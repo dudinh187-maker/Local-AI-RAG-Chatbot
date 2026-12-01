@@ -4,3 +4,9 @@ uvicorn[standard]
 sqlalchemy
 psycopg[binary]
 python-dotenv
+pgvector
+requests
+python-multipart
+pypdf
+python-docx
+psutil>=7.2,<8

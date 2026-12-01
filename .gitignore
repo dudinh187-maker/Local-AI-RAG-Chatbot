@@ -34,3 +34,11 @@ dist/
 # OS
 .DS_Store
 Thumbs.db
+
+# Local runtime & auxiliary tools
+.postgresql/
+*.sqlite*
+node_modules/
+_legacy_node/
+.agents/
+skills-lock.json
