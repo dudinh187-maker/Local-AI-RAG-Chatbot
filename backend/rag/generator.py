@@ -97,7 +97,7 @@ Hãy trả lời câu hỏi theo đúng các quy tắc đã đưa ra.
             ],
             "stream": False,
              "options": {
-        "temperature": 0
+        "temperature": 0.2
              }
         },
         timeout=300

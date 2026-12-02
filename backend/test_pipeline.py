@@ -6,7 +6,7 @@ questions = [
     "Cloud Server sử dụng công nghệ lưu trữ nào?",
     "Hệ thống backup tự động bao lâu một lần?",
     "Dữ liệu backup được lưu ở đâu?",
-    "Hệ thống có hỗ trợ Kubernetes không?"
+  "gcn cung cấp vps không?",
 ]
 
 for question in questions:
