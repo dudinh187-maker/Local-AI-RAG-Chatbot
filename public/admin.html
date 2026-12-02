@@ -1,0 +1,581 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#04111E" />
+  <title>Quản trị Khách hàng &amp; AI NOC — 168winwin</title>
+  <link rel="icon" href="/favicon.ico" sizes="any" />
+  <link rel="icon" type="image/png" href="/assets/logo-mark.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&amp;family=JetBrains+Mono:wght@500;600;700&amp;family=Plus+Jakarta+Sans:wght@600;700;800&amp;display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/css/admin.css?v=4" />
+</head>
+<body>
+  <a href="#admin-main" class="skip-link">Chuyển đến vùng làm việc chính</a>
+
+  <!-- View 1: Admin Login Gate -->
+  <section class="auth-screen" id="auth-screen">
+    <div class="auth-card">
+      <div class="auth-card__brand">
+        <picture>
+          <source srcset="/assets/logo-mark.webp" type="image/webp" />
+          <img src="/assets/logo-mark.png" alt="" width="52" height="57" fetchpriority="high" decoding="async" />
+        </picture>
+        <div>
+          <h1 class="auth-card__title"><span translate="no">168winwin</span> CRM &amp; AI NOC</h1>
+          <p class="auth-card__sub">Cổng quản trị khách hàng, CSKH &amp; tri thức Ollama RAG</p>
+        </div>
+      </div>
+
+      <form class="auth-form" id="login-form" novalidate>
+        <div class="auth-field">
+          <label for="login-username">Tài khoản quản trị</label>
+          <input type="text" id="login-username" name="username" autocomplete="username" spellcheck="false" placeholder="Nhập tài khoản…" required />
+        </div>
+
+        <div class="auth-field">
+          <label for="login-password">Mật khẩu</label>
+          <div class="password-wrap">
+            <input type="password" id="login-password" name="password" autocomplete="current-password" placeholder="Nhập mật khẩu…" required />
+            <button type="button" class="password-toggle" id="password-toggle" aria-label="Hiện mật khẩu">Hiện</button>
+          </div>
+        </div>
+
+        <p class="auth-error" id="login-error" role="alert" hidden></p>
+
+        <button type="submit" class="btn btn--gold btn--full" id="login-submit-btn">
+          Đăng nhập hệ thống
+        </button>
+      </form>
+
+      <div class="auth-card__foot">
+        <a href="/" class="auth-back-link">Quay lại trang chủ 168winwin</a>
+      </div>
+    </div>
+  </section>
+
+  <!-- View 2: Left-Sidebar Admin Workspace -->
+  <div class="admin-layout" id="admin-shell" hidden>
+    <div class="sidebar-backdrop" id="sidebar-backdrop" hidden></div>
+
+    <!-- Left Navigation & Tools Sidebar -->
+    <aside class="admin-sidebar" id="admin-sidebar" aria-label="Thanh công cụ điều hướng quản trị">
+      <div class="sidebar-brand-row">
+        <a href="/admin" class="admin-brand" id="sidebar-brand-link">
+          <picture>
+            <source srcset="/assets/logo-mark.webp" type="image/webp" />
+            <img src="/assets/logo-mark.png" alt="" width="38" height="42" decoding="async" />
+          </picture>
+          <div class="admin-brand__text">
+            <span class="admin-brand__title" translate="no">168winwin</span>
+            <span class="admin-brand__badge">CRM &amp; Ollama AI</span>
+          </div>
+        </a>
+
+        <button type="button" class="sidebar-collapse-btn" id="sidebar-collapse-btn" aria-label="Thu gọn hoặc mở rộng thanh công cụ trái" title="Thu gọn / Mở rộng thanh bên">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true">
+            <rect x="3" y="3" width="18" height="18" rx="3" />
+            <line x1="9" y1="3" x2="9" y2="21" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="sidebar-group-label">ĐIỀU HƯỚNG NGHIỆP VỤ</div>
+      <nav class="sidebar-nav" role="tablist" aria-orientation="vertical" aria-label="Các phân hệ quản trị">
+        <button type="button" class="admin-tab is-active" role="tab" aria-selected="true" aria-controls="panel-overview" id="tab-overview" data-tab="overview" title="Tổng quan hệ thống">
+          <svg class="admin-tab__icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <rect x="3" y="3" width="7" height="7" rx="1.5" />
+            <rect x="14" y="3" width="7" height="7" rx="1.5" />
+            <rect x="3" y="14" width="7" height="7" rx="1.5" />
+            <rect x="14" y="14" width="7" height="7" rx="1.5" />
+          </svg>
+          <span class="admin-tab__label">Tổng quan hệ thống</span>
+        </button>
+
+        <button type="button" class="admin-tab" role="tab" aria-selected="false" aria-controls="panel-consultations" id="tab-consultations" data-tab="consultations" tabindex="-1" title="Phiếu yêu cầu tư vấn">
+          <svg class="admin-tab__icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+            <circle cx="9" cy="7" r="4" />
+            <path d="M19 8v6" />
+            <path d="M22 11h-6" />
+          </svg>
+          <span class="admin-tab__label">Phiếu yêu cầu tư vấn</span>
+          <span class="admin-tab__count" id="badge-consultations">0</span>
+        </button>
+
+        <button type="button" class="admin-tab" role="tab" aria-selected="false" aria-controls="panel-chats" id="tab-chats" data-tab="chats" tabindex="-1" title="Hội thoại AI RAG Chat">
+          <svg class="admin-tab__icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+          </svg>
+          <span class="admin-tab__label">Hội thoại AI RAG</span>
+          <span class="admin-tab__count" id="badge-chats">0</span>
+        </button>
+
+        <button type="button" class="admin-tab" role="tab" aria-selected="false" aria-controls="panel-plans" id="tab-plans" data-tab="plans" tabindex="-1" title="Bảng giá SQL (service_plans)">
+          <svg class="admin-tab__icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <rect x="2" y="3" width="20" height="7" rx="2" />
+            <rect x="2" y="14" width="20" height="7" rx="2" />
+            <circle cx="6" cy="6.5" r="1" fill="currentColor" />
+            <circle cx="6" cy="17.5" r="1" fill="currentColor" />
+          </svg>
+          <span class="admin-tab__label">Bảng giá dịch vụ SQL</span>
+          <span class="admin-tab__count" id="badge-plans">0</span>
+        </button>
+
+        <button type="button" class="admin-tab" role="tab" aria-selected="false" aria-controls="panel-rag" id="tab-rag" data-tab="rag" tabindex="-1" title="Kho tri thức & Vector RAG">
+          <svg class="admin-tab__icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+            <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+          </svg>
+          <span class="admin-tab__label">Kho tri thức RAG</span>
+          <span class="admin-tab__count" id="badge-rag">0</span>
+        </button>
+
+        <button type="button" class="admin-tab" role="tab" aria-selected="false" aria-controls="panel-subscribers" id="tab-subscribers" data-tab="subscribers" tabindex="-1" title="Email nhận bản tin">
+          <svg class="admin-tab__icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <rect x="2" y="4" width="20" height="16" rx="2" />
+            <path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7" />
+          </svg>
+          <span class="admin-tab__label">Email nhận bản tin</span>
+          <span class="admin-tab__count" id="badge-subscribers">0</span>
+        </button>
+      </nav>
+
+      <!-- Compact Live Engine Health inside Sidebar -->
+      <div class="sidebar-status-card" role="status" aria-label="Trạng thái kết nối hạ tầng">
+        <div class="sidebar-status-card__title">TRẠNG THÁI KẾT NỐI</div>
+        <div class="sidebar-status-row" id="status-db-driver">CSDL: Đang kiểm tra…</div>
+        <div class="sidebar-status-row" id="status-ai">AI: Đang kiểm tra…</div>
+      </div>
+
+      <!-- Bottom Quick Tools -->
+      <div class="sidebar-footer">
+        <a href="/" class="sidebar-tool-btn" title="Mở trang chủ khách hàng 168winwin">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+            <polyline points="9 22 9 12 15 12 15 22" />
+          </svg>
+          <span class="sidebar-tool-btn__label">Trang chủ Web</span>
+        </a>
+
+        <button type="button" class="sidebar-tool-btn sidebar-tool-btn--logout" id="logout-btn" title="Đăng xuất khỏi phiên quản trị">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+            <polyline points="16 17 21 12 16 7" />
+            <line x1="21" y1="12" x2="9" y2="12" />
+          </svg>
+          <span class="sidebar-tool-btn__label">Đăng xuất</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Right Content Area -->
+    <div class="admin-workspace">
+      <header class="workspace-topbar">
+        <div class="workspace-topbar__left">
+          <button type="button" class="mobile-menu-btn" id="mobile-menu-btn" aria-label="Mở menu quản trị">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+              <line x1="3" y1="6" x2="21" y2="6" />
+              <line x1="3" y1="12" x2="21" y2="12" />
+              <line x1="3" y1="18" x2="21" y2="18" />
+            </svg>
+          </button>
+          <div>
+            <h1 class="workspace-title" id="workspace-title">Tổng quan hệ thống</h1>
+            <p class="workspace-subtitle" id="workspace-subtitle">Giám sát thời gian thực CSDL PostgreSQL, Ollama AI &amp; hoạt động CSKH</p>
+          </div>
+        </div>
+
+        <div class="workspace-topbar__actions">
+          <span class="rag-status-pill" id="status-pg-bridge">PostgreSQL đang kiểm tra…</span>
+
+          <button type="button" class="btn btn--secondary" id="refresh-btn">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true">
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+              <path d="M3 3v5h5" />
+              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+              <path d="M16 16h5v5" />
+            </svg>
+            <span>Làm mới</span>
+          </button>
+
+          <a href="/api/admin/export/consultations.csv" class="btn btn--gold-sm" id="export-csv-btn">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
+            <span>Xuất CSV / Excel</span>
+          </a>
+        </div>
+      </header>
+
+      <main class="admin-main" id="admin-main" tabindex="-1">
+        <!-- Toast / Live Status Banner -->
+        <div class="admin-toast" id="admin-toast" role="status" aria-live="polite" hidden></div>
+
+        <!-- Panel 0: Overview Dashboard -->
+        <section class="admin-view" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
+          <div class="kpi-grid" aria-label="Chỉ số vận hành trọng yếu">
+            <article class="kpi-card kpi-card--highlight">
+              <span class="kpi-card__label">Phiếu mới chờ liên hệ</span>
+              <strong class="kpi-card__value" id="kpi-new">0</strong>
+              <span class="kpi-card__hint">Ưu tiên phản hồi trong 15&nbsp;phút</span>
+            </article>
+
+            <article class="kpi-card">
+              <span class="kpi-card__label">Tổng phiếu tư vấn</span>
+              <strong class="kpi-card__value" id="kpi-total">0</strong>
+              <span class="kpi-card__hint" id="kpi-progress-sub">0 đang tư vấn · 0 đã hoàn tất</span>
+            </article>
+
+            <article class="kpi-card">
+              <span class="kpi-card__label">Hội thoại AI RAG</span>
+              <strong class="kpi-card__value" id="kpi-chats">0</strong>
+              <span class="kpi-card__hint" id="kpi-chats-sub">0 phiên trò chuyện khách hàng</span>
+            </article>
+
+            <article class="kpi-card">
+              <span class="kpi-card__label">Vector Tri thức &amp; Bản tin</span>
+              <strong class="kpi-card__value" id="kpi-rag-vectors">0</strong>
+              <span class="kpi-card__hint" id="kpi-subscribers-sub">0 email đăng ký nhận tin</span>
+            </article>
+          </div>
+
+          <!-- Engine & Database Architecture Strip -->
+          <div class="engine-cards-grid">
+            <article class="engine-card">
+              <div class="engine-card__head">
+                <span class="engine-card__tag">CSDL QUAN HỆ</span>
+                <span class="engine-dot is-online" id="dot-pg"></span>
+              </div>
+              <h3 class="engine-card__title" id="overview-pg-title">PostgreSQL 8 bảng chuẩn</h3>
+              <p class="engine-card__meta" id="overview-pg-meta">Đang kiểm tra kết nối cơ sở dữ liệu…</p>
+            </article>
+
+            <article class="engine-card">
+              <div class="engine-card__head">
+                <span class="engine-card__tag">OLLAMA GENERATION</span>
+                <span class="engine-dot" id="dot-llm"></span>
+              </div>
+              <h3 class="engine-card__title" id="overview-llm-title">Local LLM (qwen2.5:7b)</h3>
+              <p class="engine-card__meta" id="overview-llm-meta">Đang kiểm tra dịch vụ Ollama trên 127.0.0.1:11434…</p>
+              <p class="engine-card__meta" id="overview-runtime">Đang đọc CPU và RAM của máy chủ…</p>
+            </article>
+
+            <article class="engine-card">
+              <div class="engine-card__head">
+                <span class="engine-card__tag">VECTOR EMBEDDING RAG</span>
+                <span class="engine-dot" id="dot-embed"></span>
+              </div>
+              <h3 class="engine-card__title" id="overview-embed-title">BGE-M3 (1024 chiều)</h3>
+              <p class="engine-card__meta" id="overview-embed-meta">Đang kiểm tra độ phủ vector trên bảng rag_chunks…</p>
+            </article>
+          </div>
+
+          <!-- Recent Leads & Recent Chat Sessions -->
+          <div class="overview-split">
+            <div class="admin-panel">
+              <div class="panel-head-row">
+                <div>
+                  <h2 class="panel-section-title">Phiếu yêu cầu tư vấn mới nhất</h2>
+                  <p class="panel-section-sub">Dữ liệu trực tiếp từ bảng <code>contact_leads</code></p>
+                </div>
+                <button type="button" class="btn btn--secondary btn--xs" data-jump-tab="consultations">Mở danh sách</button>
+              </div>
+              <div class="recent-list" id="overview-recent-leads"></div>
+            </div>
+
+            <div class="admin-panel">
+              <div class="panel-head-row">
+                <div>
+                  <h2 class="panel-section-title">Phiên chat Ollama AI gần đây</h2>
+                  <p class="panel-section-sub">Bấm vào một phiên để mở khung hội thoại &amp; tóm tắt AI</p>
+                </div>
+                <button type="button" class="btn btn--secondary btn--xs" data-jump-tab="chats">Mở CSKH Chat</button>
+              </div>
+              <div class="recent-list" id="overview-recent-chats"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Panel 1: Consultations Table -->
+        <section class="admin-panel admin-view" id="panel-consultations" role="tabpanel" aria-labelledby="tab-consultations" hidden>
+          <div class="toolbar">
+            <div class="toolbar__search">
+              <label for="search-consultations" class="sr-only">Tìm kiếm phiếu tư vấn</label>
+              <input type="search" id="search-consultations" autocomplete="off" placeholder="Tìm theo họ tên, SĐT, email, mã phiếu…" />
+            </div>
+
+            <div class="toolbar__filters">
+              <label for="filter-status" class="sr-only">Lọc theo trạng thái</label>
+              <select id="filter-status">
+                <option value="all">Tất cả trạng thái</option>
+                <option value="new">Mới tiếp nhận</option>
+                <option value="contacted">Đang tư vấn</option>
+                <option value="closed">Đã hoàn tất</option>
+              </select>
+
+              <label for="filter-service" class="sr-only">Lọc theo gói dịch vụ</label>
+              <select id="filter-service">
+                <option value="all">Tất cả dịch vụ</option>
+                <option value="Cloud Server">Cloud Server</option>
+                <option value="Thuê máy chủ">Thuê máy chủ</option>
+                <option value="Chỗ đặt Server">Chỗ đặt Server</option>
+                <option value="Email doanh nghiệp">Email doanh nghiệp</option>
+                <option value="Cloud Backup">Cloud Backup</option>
+                <option value="CDN & Streaming">CDN &amp; Streaming</option>
+                <option value="Quản trị Server">Quản trị Server</option>
+                <option value="Tư vấn giải pháp">Tư vấn giải pháp</option>
+                <option value="Tư vấn qua RAG Chat">Tư vấn qua RAG Chat</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Mã &amp; Thời gian</th>
+                  <th>Khách hàng</th>
+                  <th>Gói dịch vụ</th>
+                  <th>Nhu cầu &amp; Ghi chú nội bộ</th>
+                  <th>Trạng thái xử lý</th>
+                  <th>Thao tác</th>
+                </tr>
+              </thead>
+              <tbody id="consultations-tbody"></tbody>
+            </table>
+          </div>
+          <div class="empty-state" id="consultations-empty" hidden>
+            <p class="empty-state__title">Chưa có phiếu yêu cầu tư vấn nào khớp bộ lọc</p>
+            <p class="empty-state__desc">Khi khách hàng gửi biểu mẫu hoặc để lại SĐT trong khung chat, thông tin sẽ xuất hiện tại đây.</p>
+          </div>
+        </section>
+
+        <!-- Panel 2: 2-Column CSKH AI RAG Chat Workspace -->
+        <section class="admin-view" id="panel-chats" role="tabpanel" aria-labelledby="tab-chats" hidden>
+          <div class="cskh-chat-layout">
+            <!-- Left Column: Session List -->
+            <div class="cskh-sessions-pane">
+              <div class="cskh-sessions-pane__search">
+                <label for="search-chats" class="sr-only">Tìm kiếm phiên hội thoại</label>
+                <input type="search" id="search-chats" autocomplete="off" placeholder="Tìm theo SĐT, nội dung chat, mã phiên…" />
+              </div>
+              <div class="cskh-sessions-list" id="chats-list"></div>
+              <div class="empty-state" id="chats-empty" hidden>
+                <p class="empty-state__title">Chưa có cuộc hội thoại nào</p>
+                <p class="empty-state__desc">Tin nhắn từ widget chat trên trang khách hàng sẽ tự động đồng bộ vào đây.</p>
+              </div>
+            </div>
+
+            <!-- Right Column: Conversation Thread + Ollama Summary -->
+            <div class="cskh-thread-pane">
+              <div class="cskh-thread-header">
+                <div>
+                  <h2 class="cskh-thread-title" id="chat-active-title">Chọn một phiên hội thoại</h2>
+                  <p class="cskh-thread-meta" id="chat-active-meta">Chi tiết tin nhắn, nguồn trích dẫn RAG và tóm tắt AI sẽ hiển thị tại đây</p>
+                </div>
+                <button type="button" class="btn btn--gold-sm" id="summarize-chat-btn" disabled>
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true">
+                    <path d="M12 3l1.9 5.8H20l-4.9 3.6 1.9 5.8L12 14.6l-5 3.6 1.9-5.8L4 8.8h6.1L12 3z" />
+                  </svg>
+                  <span>Tóm tắt bằng Ollama AI</span>
+                </button>
+              </div>
+
+              <!-- Collapsible Ollama AI Summary Box -->
+              <div class="cskh-ai-summary" id="chat-summary-box" hidden>
+                <div class="cskh-ai-summary__head">
+                  <strong id="chat-summary-model">Tóm tắt hội thoại (Ollama qwen2.5:7b)</strong>
+                  <button type="button" class="cskh-summary-close" id="close-summary-btn" aria-label="Ẩn bảng tóm tắt">Ẩn</button>
+                </div>
+                <div class="cskh-ai-summary__grid">
+                  <div class="cskh-summary-block">
+                    <span class="cskh-summary-label">Tóm tắt nhu cầu</span>
+                    <p id="chat-summary-text">—</p>
+                  </div>
+                  <div class="cskh-summary-block">
+                    <span class="cskh-summary-label">Thông tin trích xuất</span>
+                    <p id="chat-summary-extracted">—</p>
+                  </div>
+                  <div class="cskh-summary-block">
+                    <span class="cskh-summary-label">Đề xuất bước tiếp theo</span>
+                    <p id="chat-summary-actions">—</p>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Scrollable Bubble Timeline -->
+              <div class="cskh-thread-messages" id="chat-thread-messages">
+                <div class="empty-state">
+                  <p class="empty-state__title">Chưa chọn phiên trò chuyện</p>
+                  <p class="empty-state__desc">Hãy chọn một phiên ở danh sách bên trái để xem lịch sử trao đổi với Ollama AI.</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Panel 3: SQL Service Plans -->
+        <section class="admin-panel admin-view" id="panel-plans" role="tabpanel" aria-labelledby="tab-plans" hidden>
+          <div class="toolbar">
+            <div class="toolbar__search">
+              <label for="search-plans" class="sr-only">Tìm kiếm gói dịch vụ SQL</label>
+              <input type="search" id="search-plans" autocomplete="off" placeholder="Tìm theo mã gói (CS_A, VPS_B), tên gói, CPU, ưu đãi…" />
+            </div>
+            <div class="toolbar__filters">
+              <label for="filter-plan-cat" class="sr-only">Nhóm dịch vụ</label>
+              <select id="filter-plan-cat">
+                <option value="all">Tất cả nhóm (20 gói)</option>
+                <option value="CLOUD_SERVER">CLOUD_SERVER</option>
+                <option value="CLOUD_VPS">CLOUD_VPS</option>
+                <option value="EMAIL_SERVER">EMAIL_SERVER</option>
+                <option value="COLOCATION">COLOCATION</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Mã gói</th>
+                  <th>Nhóm</th>
+                  <th>Tên gói dịch vụ</th>
+                  <th>Đơn giá / tháng</th>
+                  <th>Cấu hình (vCPU / RAM / SSD)</th>
+                  <th>Chi tiết &amp; Ưu đãi</th>
+                  <th>Trang PDF</th>
+                </tr>
+              </thead>
+              <tbody id="plans-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- Panel 4: RAG Knowledge Documents & Vector Chunks -->
+        <section class="admin-panel admin-view" id="panel-rag" role="tabpanel" aria-labelledby="tab-rag" hidden>
+          <div class="rag-grid">
+            <form class="rag-upload-box" id="rag-doc-form" novalidate>
+              <h3 class="rag-box-title">Nạp tài liệu tri thức RAG</h3>
+              <p class="rag-box-sub">Tài liệu mới sẽ tự động được tách đoạn và nhúng vector 1024 chiều bằng <strong>Ollama BGE-M3</strong>.</p>
+              <div class="rag-form-row">
+                <div class="auth-field">
+                  <label for="rag-input-mode">Nguồn tài liệu</label>
+                  <select id="rag-input-mode">
+                    <option value="file">Tệp từ máy</option>
+                    <option value="text">Nhập văn bản</option>
+                  </select>
+                </div>
+                <div class="auth-field">
+                  <label for="rag-doc-status">Trạng thái duyệt</label>
+                  <select id="rag-doc-status">
+                    <option value="approved">Approved (Cho phép RAG trả lời)</option>
+                    <option value="draft">Draft (Bản nháp — Chưa dùng)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="auth-field" id="rag-file-fields">
+                <label for="rag-document-file">Tệp tài liệu</label>
+                <input type="file" id="rag-document-file" accept=".pdf,.docx,.txt,.md" aria-describedby="rag-file-help" />
+                <p class="rag-field-help" id="rag-file-help">PDF có văn bản, DOCX, TXT hoặc Markdown (.md). Tối đa 10 MB.</p>
+              </div>
+              <div id="rag-text-fields" hidden>
+                <div class="auth-field">
+                  <label for="rag-file-name">Tên tài liệu nguồn</label>
+                  <input type="text" id="rag-file-name" maxlength="255" placeholder="Ví dụ: chinh_sach_sla_2026.md" />
+                </div>
+                <div class="auth-field">
+                  <label for="rag-doc-content">Nội dung tài liệu</label>
+                  <textarea id="rag-doc-content" rows="4" aria-describedby="rag-text-help"></textarea>
+                  <p class="rag-field-help" id="rag-text-help">Dùng một dòng trống để ngăn cách các đoạn.</p>
+                </div>
+              </div>
+              <p class="rag-box-sub" id="rag-replacement-note" role="status" hidden></p>
+              <p class="rag-form-error" id="rag-doc-error" role="alert" hidden></p>
+              <div class="rag-submit-row">
+                <button type="submit" class="btn btn--gold" id="rag-doc-submit">Nạp tài liệu &amp; Tạo Vector</button>
+                <button type="button" class="btn btn--secondary" id="rag-cancel-replacement" hidden>Hủy thay nội dung</button>
+                <button type="button" class="btn btn--secondary" id="sync-vectors-btn">Đồng bộ Vector BGE-M3</button>
+              </div>
+            </form>
+
+            <div class="rag-docs-box">
+              <h3 class="rag-box-title">Danh sách tài liệu RAG (rag_documents)</h3>
+              <p class="rag-box-sub">Chỉ tài liệu ở trạng thái <strong>Approved</strong> mới được đưa vào ngữ cảnh sinh câu trả lời của Ollama.</p>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>ID &amp; Tên tệp</th>
+                      <th>Số Chunks / Vectors</th>
+                      <th>Trạng thái phê duyệt</th>
+                      <th>Thao tác</th>
+                    </tr>
+                  </thead>
+                  <tbody id="rag-docs-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div class="rag-chunks-section">
+            <div class="toolbar">
+              <h3 class="rag-box-title">Các đoạn tri thức đã tách (rag_chunks &amp; Vector BGE-M3 1024 chiều)</h3>
+              <div class="toolbar__search">
+                <label for="search-chunks" class="sr-only">Tìm trong nội dung chunks</label>
+                <input type="search" id="search-chunks" autocomplete="off" placeholder="Tìm từ khóa trong các đoạn chunk (OpenStack, CEPH, SPF, hoàn tiền)…" />
+              </div>
+            </div>
+            <div class="chat-logs" id="rag-chunks-list"></div>
+          </div>
+        </section>
+
+        <!-- Panel 5: Newsletter Subscribers -->
+        <section class="admin-panel admin-view" id="panel-subscribers" role="tabpanel" aria-labelledby="tab-subscribers" hidden>
+          <div class="toolbar">
+            <div class="toolbar__search">
+              <label for="search-subscribers" class="sr-only">Tìm kiếm email đăng ký</label>
+              <input type="search" id="search-subscribers" autocomplete="off" placeholder="Tìm theo địa chỉ email…" />
+            </div>
+            <button type="button" class="btn btn--secondary" id="copy-emails-btn">Sao chép toàn bộ Email</button>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>STT</th>
+                  <th>Địa chỉ Email</th>
+                  <th>Thời gian đăng ký</th>
+                </tr>
+              </thead>
+              <tbody id="subscribers-tbody"></tbody>
+            </table>
+          </div>
+          <div class="empty-state" id="subscribers-empty" hidden>
+            <p class="empty-state__title">Chưa có email đăng ký nhận bản tin</p>
+            <p class="empty-state__desc">Danh sách email đăng ký ở chân trang chủ sẽ hiển thị tại đây.</p>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Confirmation Dialog for Destructive Delete Action -->
+  <div class="modal-backdrop" id="confirm-backdrop" hidden></div>
+  <div class="confirm-dialog" id="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="confirm-title" hidden>
+    <h3 class="confirm-dialog__title" id="confirm-title">Xác nhận xóa dữ liệu?</h3>
+    <p class="confirm-dialog__desc" id="confirm-desc">Thao tác này sẽ xóa vĩnh viễn bản ghi khỏi cơ sở dữ liệu.</p>
+    <div class="confirm-dialog__actions">
+      <button type="button" class="btn btn--secondary" id="confirm-cancel-btn">Giữ lại</button>
+      <button type="button" class="btn btn--danger" id="confirm-delete-btn">Xác nhận xóa</button>
+    </div>
+  </div>
+
+  <script src="/js/admin.js?v=4" defer></script>
+</body>
+</html>
