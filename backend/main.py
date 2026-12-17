@@ -189,7 +189,9 @@ def get_db_diagnostics() -> dict:
                         (SELECT COUNT(*) FROM conversation_sessions) AS conversation_sessions,
                         (SELECT COUNT(*) FROM chat_messages) AS chat_messages,
                         (SELECT COUNT(*) FROM contact_leads) AS contact_leads,
-                        (SELECT COUNT(*) FROM newsletter_subscribers) AS newsletter_subscribers;
+                        (SELECT COUNT(*) FROM newsletter_subscribers) AS newsletter_subscribers,
+                        (SELECT COUNT(*) FROM customer_contracts) AS customer_contracts,
+                        (SELECT COUNT(*) FROM customer_contracts WHERE status = 'active' AND end_date <= CURRENT_DATE + INTERVAL '15 days') AS expiring_contracts;
                     """
                 )
                 counts = {k: int(v) for k, v in cur.fetchone().items()}
@@ -419,6 +421,34 @@ def api_chat_history(request: Request, response: Response):
     }
 
 
+# @app.post("/api/chat")
+# def api_chat(body: dict, request: Request, response: Response):
+#     message = str(body.get("message") or "").strip()
+#     if not message:
+#         return JSONResponse(status_code=400, content={"ok": False, "message": "Vui lòng nhập nội dung tin nhắn."})
+
+#     session_token = customer_chat_token(request) or f"web-{secrets.token_hex(24)}"
+#     rag_response = process_chat_message(session_token, message)
+#     response.headers["Cache-Control"] = "no-store"
+#     response.set_cookie(
+#         CHAT_SESSION_COOKIE,
+#         session_token,
+#         max_age=CHAT_SESSION_AGE,
+#         path="/api/chat",
+#         httponly=True,
+#         samesite="lax",
+#         secure=request.url.scheme == "https",
+#     )
+#     return {
+#         "ok": True,
+#         "reply": rag_response["answer"],
+#         "intentType": rag_response.get("intentType"),
+#         "retrievalMode": rag_response.get("retrievalMode"),
+#         "sources": rag_response.get("sources") or [],
+#         "latencyMs": rag_response.get("latencyMs"),
+#         "timestamp": now_iso(),
+#     }
+
 @app.post("/api/chat")
 def api_chat(body: dict, request: Request, response: Response):
     message = str(body.get("message") or "").strip()
@@ -426,7 +456,12 @@ def api_chat(body: dict, request: Request, response: Response):
         return JSONResponse(status_code=400, content={"ok": False, "message": "Vui lòng nhập nội dung tin nhắn."})
 
     session_token = customer_chat_token(request) or f"web-{secrets.token_hex(24)}"
-    rag_response = process_chat_message(session_token, message)
+    rag_response = process_chat_message(session_token, message) or {}
+    reply_text = (
+        rag_response.get("answer")
+        or "Xin lỗi, hệ thống AI đang quá tải tạm thời. Bạn vui lòng thử gửi lại tin nhắn sau ít giây."
+    )
+
     response.headers["Cache-Control"] = "no-store"
     response.set_cookie(
         CHAT_SESSION_COOKIE,
@@ -439,14 +474,13 @@ def api_chat(body: dict, request: Request, response: Response):
     )
     return {
         "ok": True,
-        "reply": rag_response["answer"],
-        "intentType": rag_response.get("intentType"),
-        "retrievalMode": rag_response.get("retrievalMode"),
+        "reply": reply_text,
+        "intentType": rag_response.get("intentType") or "FALLBACK",
+        "retrievalMode": rag_response.get("retrievalMode") or "none",
         "sources": rag_response.get("sources") or [],
-        "latencyMs": rag_response.get("latencyMs"),
+        "latencyMs": rag_response.get("latencyMs") or 0,
         "timestamp": now_iso(),
     }
-
 
 # ==========================================================================
 # 2. Admin Auth & Dashboard Endpoints
@@ -660,7 +694,7 @@ def api_admin_overview(_admin: str = Depends(require_admin)):
             cur.execute("SELECT * FROM service_plans ORDER BY service_category, price_vnd ASC;")
             service_plans = []
             for p in cur.fetchall():
-                p["price_vnd"] = int(p["price_vnd"])
+                p["price_vnd"] = int(p["price_vnd"])if p.get("price_vnd") is not None else 0
                 service_plans.append(p)
 
             cur.execute(
@@ -736,7 +770,154 @@ def api_admin_overview(_admin: str = Depends(require_admin)):
         "ragChunks": rag_chunks,
     }
 
+@app.get("/api/admin/contracts")
+def api_list_contracts(
+    status: str | None = None,
+    expiring_days: int | None = None,
+    search: str | None = None,
+    _admin: str = Depends(require_admin),
+):
+    conditions = []
+    params = []
 
+    if status and status in ("active", "expiring_soon", "expired", "cancelled"):
+        conditions.append("c.status = %s")
+        params.append(status)
+
+    if expiring_days is not None and expiring_days > 0:
+        conditions.append("c.status = 'active' AND c.end_date <= CURRENT_DATE + (%s * INTERVAL '1 day')")
+        params.append(expiring_days)
+
+    if search and search.strip():
+        kw = f"%{search.strip()}%"
+        conditions.append("(c.contract_code ILIKE %s OR c.customer_name ILIKE %s OR c.customer_phone ILIKE %s)")
+        params.extend([kw, kw, kw])
+
+    where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+
+    with get_connection() as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                f"""
+                SELECT
+                    c.*,
+                    sp.plan_name,
+                    (c.end_date - CURRENT_DATE) AS days_remaining
+                FROM customer_contracts c
+                LEFT JOIN service_plans sp ON sp.plan_code = c.plan_code
+                {where_clause}
+                ORDER BY c.end_date ASC, c.contract_id DESC;
+                """,
+                params,
+            )
+            rows = cur.fetchall()
+
+    contracts = []
+    for r in rows:
+        r["total_amount"] = int(r["total_amount"])
+        r["days_remaining"] = int(r["days_remaining"])
+        r["start_date"] = _to_iso(r["start_date"])
+        r["end_date"] = _to_iso(r["end_date"])
+        r["created_at"] = _to_iso(r["created_at"])
+        r["updated_at"] = _to_iso(r.get("updated_at"))
+        contracts.append(r)
+
+    return {"ok": True, "total": len(contracts), "contracts": contracts}
+
+
+@app.post("/api/admin/contracts", status_code=201)
+async def api_create_contract(request: Request, _admin: str = Depends(require_admin)):
+    body = await request.json()
+    contract_code = str(body.get("contract_code") or "").strip().upper()
+    customer_name = str(body.get("customer_name") or "").strip()
+    customer_phone = re.sub(r"[\s.\-()]", "", str(body.get("customer_phone") or "").strip())
+    customer_email = str(body.get("customer_email") or "").strip() or None
+    plan_code = str(body.get("plan_code") or "").strip() or None
+    service_summary = str(body.get("service_summary") or "").strip() or None
+    start_date = str(body.get("start_date") or "").strip()
+    end_date = str(body.get("end_date") or "").strip()
+    billing_cycle = str(body.get("billing_cycle") or "monthly").strip()
+    total_amount = int(body.get("total_amount") or 0)
+    status = str(body.get("status") or "active").strip()
+    notes = str(body.get("notes") or "").strip() or None
+
+    if len(contract_code) < 2 or len(customer_name) < 2 or not customer_phone or not start_date or not end_date:
+        raise HTTPException(status_code=400, detail="Vui lòng nhập đầy đủ mã HĐ, tên khách, SĐT, ngày bắt đầu và ngày kết thúc.")
+    if end_date < start_date:
+        raise HTTPException(status_code=400, detail="Ngày kết thúc không được nhỏ hơn ngày bắt đầu.")
+
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO customer_contracts (
+                        contract_code, customer_name, customer_phone, customer_email,
+                        plan_code, service_summary, start_date, end_date,
+                        billing_cycle, total_amount, status, notes, created_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING contract_id, contract_code;
+                    """,
+                    (
+                        contract_code, customer_name, customer_phone, customer_email,
+                        plan_code, service_summary, start_date, end_date,
+                        billing_cycle, total_amount, status, notes, now_iso(),
+                    ),
+                )
+                created = cur.fetchone()
+            conn.commit()
+    except Exception as exc:
+        err_msg = str(exc)
+        if "unique" in err_msg.lower():
+            raise HTTPException(status_code=409, detail=f"Mã hợp đồng '{contract_code}' đã tồn tại.") from exc
+        if "foreign key" in err_msg.lower():
+            raise HTTPException(status_code=400, detail=f"Mã gói '{plan_code}' không tồn tại trong service_plans.") from exc
+        raise HTTPException(status_code=400, detail=f"Lỗi lưu hợp đồng: {err_msg}") from exc
+
+    return {"ok": True, "contractId": created[0], "contractCode": created[1]}
+
+
+@app.patch("/api/admin/contracts/{contract_id}")
+async def api_update_contract(contract_id: int, request: Request, _admin: str = Depends(require_admin)):
+    body = await request.json()
+    allowed = {
+        "customer_name", "customer_phone", "customer_email", "plan_code",
+        "service_summary", "start_date", "end_date", "billing_cycle",
+        "total_amount", "status", "notes",
+    }
+    updates = {k: v for k, v in body.items() if k in allowed}
+    if not updates:
+        raise HTTPException(status_code=400, detail="Không có trường dữ liệu hợp lệ để cập nhật.")
+
+    updates["updated_at"] = now_iso()
+    set_clauses = [f"{col} = %s" for col in updates.keys()]
+    params = list(updates.values()) + [contract_id]
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"UPDATE customer_contracts SET {', '.join(set_clauses)} WHERE contract_id = %s;",
+                params,
+            )
+            changed = cur.rowcount
+        conn.commit()
+
+    if changed == 0:
+        raise HTTPException(status_code=404, detail="Không tìm thấy hợp đồng cần cập nhật.")
+    return {"ok": True}
+
+
+@app.delete("/api/admin/contracts/{contract_id}")
+def api_delete_contract(contract_id: int, _admin: str = Depends(require_admin)):
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM customer_contracts WHERE contract_id = %s;", (contract_id,))
+            changed = cur.rowcount
+        conn.commit()
+
+    if changed == 0:
+        raise HTTPException(status_code=404, detail="Không tìm thấy hợp đồng cần xóa.")
+    return {"ok": True}
 @app.post("/api/admin/chats/{session_token}/summarize")
 def api_summarize_chat(session_token: str, _admin: str = Depends(require_admin)):
     summary = summarize_chat_session(session_token)

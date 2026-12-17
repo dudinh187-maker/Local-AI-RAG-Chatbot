@@ -1,24 +1,20 @@
-
 from rag.embedding import create_embedding
 from database.connection import get_connection
 from pgvector.psycopg import register_vector
 from pgvector import Vector
 
-TOP_K = 3
-
-# Ngưỡng cosine similarity ban đầu để thử nghiệm.
-# Chưa phải ngưỡng chính thức.
-SIMILARITY_THRESHOLD = 0.50
+TOP_K = 5
+SIMILARITY_THRESHOLD = 0.56
+MAX_SCORE_DROP = 0.14
 
 
-def retrieve(question, include_draft=False):
+def retrieve(question: str, include_draft: bool = False) -> dict:
     """
     Tìm kiếm các chunks liên quan đến câu hỏi.
 
     include_draft=True: cho phép tìm tài liệu draft để kiểm thử.
     include_draft=False: chỉ tìm tài liệu approved.
     """
-
     if not question or not question.strip():
         raise ValueError("Câu hỏi không được để trống.")
 
@@ -52,57 +48,65 @@ def retrieve(question, include_draft=False):
                 LIMIT %s;
                 """,
                 (
-                     Vector(question_embedding),
-                     include_draft,
-                     Vector(question_embedding),
-                     TOP_K
-                )
+                    Vector(question_embedding),
+                    include_draft,
+                    Vector(question_embedding),
+                    TOP_K,
+                ),
             )
 
             rows = cur.fetchall()
 
-    # 3. Kiểm tra kết quả
-    results = []
+    if not rows:
+        return {
+            "status": "not_found",
+            "answer": None,
+            "sources": [],
+        }
 
-    for row in rows:
-        similarity = float(row[5])
-
-        results.append({
+    # 3. Chuẩn hóa danh sách kết quả
+    results = [
+        {
             "chunk_id": row[0],
             "file_name": row[1],
             "chunk_index": row[2],
             "source_page": row[3],
             "text": row[4],
-            "similarity": similarity
-        })
+            "similarity": round(float(row[5]), 4),
+        }
+        for row in rows
+    ]
 
-    # 4. Lọc theo ngưỡng
+    # 4. Lọc theo ngưỡng cứng (SIMILARITY_THRESHOLD) và độ rơi tương đối (MAX_SCORE_DROP)
+    top_score = results[0]["similarity"]
     relevant_results = [
-        item for item in results
+        item
+        for item in results
         if item["similarity"] >= SIMILARITY_THRESHOLD
+        and (top_score - item["similarity"]) <= MAX_SCORE_DROP
     ]
 
     if not relevant_results:
         return {
             "status": "not_found",
             "answer": None,
-            "sources": []
+            "sources": [],
         }
 
     return {
         "status": "success",
         "answer": None,
-        "sources": relevant_results
+        "sources": relevant_results,
     }
 
 
 if __name__ == "__main__":
-
     test_questions = [
         "Nền tảng nào được sử dụng để lưu trữ dữ liệu Cloud Server?",
         "Hệ thống backup tự động bao lâu một lần?",
-        "Email Server hỗ trợ những giao thức nào?",
-        "Hệ thống có hỗ trợ Kubernetes không?"
+        "Dịch vụ CDN giúp tăng tốc website và chống DDoS như thế nào?",
+        "Cloud GPU sử dụng card đồ họa gì?",
+        "Hệ thống có hỗ trợ Kubernetes không?",
     ]
 
     for question in test_questions:
@@ -110,12 +114,11 @@ if __name__ == "__main__":
         print("Câu hỏi:", question)
 
         result = retrieve(question, include_draft=True)
-
         print("Status:", result["status"])
 
         for item in result["sources"]:
             print(
-                f"\nChunk: {item['chunk_id']}"
+                f"\nChunk: {item['chunk_id']} ({item['file_name']})"
                 f"\nSimilarity: {item['similarity']:.4f}"
                 f"\nNội dung: {item['text']}"
             )

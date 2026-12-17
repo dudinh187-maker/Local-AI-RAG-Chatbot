@@ -18,7 +18,7 @@ from backend.services.db_runtime import (
     retrieve_chunks,
     run_rag_pipeline,
 )
-from backend.services.sql_service import strip_vietnamese_tones, try_query_service_plans_sql
+from backend.services.sql_service import strip_vietnamese_tones, try_query_customer_contract_sql, try_query_service_plans_sql
 
 logger = logging.getLogger(__name__)
 NOT_FOUND_MESSAGE = "Xin lỗi, tôi chưa tìm thấy đủ thông tin để trả lời câu hỏi này."
@@ -104,12 +104,13 @@ def is_security_probe(text: str) -> bool:
 def is_out_of_scope(text: str) -> bool:
     norm = strip_vietnamese_tones(text)
     it_keywords = [
-        "vps", "cloud", "server", "may chu", "email", "mail", "colocation", "cho dat", "rack",
+        "vps", "gpu", "vgpu", "a100", "tesla", "rtx", "dedicated", "storage", "nas", "singapore",
+        "bandwidth", "cloud", "server", "may chu", "email", "mail", "colocation", "cho dat", "rack",
         "datacenter", "tier", "ram", "cpu", "core", "ssd", "nvme", "openstack", "ceph",
         "backup", "sao luu", "firewall", "bao mat", "uptime", "hoan tien", "chinh sach",
         "chuyen du lieu", "ssl", "website", "thiet ke web", "cdn", "bang thong", "ip",
         "spf", "dkim", "ptr", "zimbra", "kerio", "kubernetes", "k8s", "docker", "linux",
-        "windows", "wordpress", "gia", "khuyen mai", "uu dai", "gia han", "nang cap", "goi",
+        "windows", "wordpress", "gia", "khuyen mai", "uu dai", "gia han", "nang cap", "goi","hopdong","global", "quoc te",
     ]
     if any(kw in norm for kw in it_keywords):
         return False
@@ -166,21 +167,54 @@ def get_recent_session_history(session_token: str, limit_messages: int = 4) -> l
         return []
 
 
+# def build_effective_query(question: str, history: list[dict]) -> str:
+#     norm = strip_vietnamese_tones(question)
+#     needs_carry = bool(
+#         re.search(
+#             r"\b(goi\s*(do|nay|tren|vua\s*roi)|2\s*goi|hai\s*goi|con\s*goi|the\s*con|vay\s*con|so\s*sanh\s*2\s*goi)\b",
+#             norm,
+#         )
+#     )
+#     if not needs_carry or not history:
+#         return question
+
+#     last_user = next((m["content"] for m in reversed(history) if m["role"] == "user"), "")
+#     last_ast = next((m["content"][:200] for m in reversed(history) if m["role"] == "assistant"), "")
+#     return "\n".join(part for part in (last_user, last_ast, question) if part)
+
+SERVICE_TOPIC_PATTERN = re.compile(
+    r"\b("
+    r"cloud\s*server|cloud\s*vps|vps(\s*global|\s*viet\s*nam|\s*quoc\s*te|\s*singapore)?|"
+    r"cloud\s*gpu|gpu\s*server|vgpu|dedicated(\s*server)?|"
+    r"cloud\s*storage|cloud\s*nas|cloud\s*camera|cloud\s*backup|"
+    r"cdn|streaming|livestream|email\s*server|colocation|cho\s*dat(\s*may\s*chu)?"
+    r")\b"
+)
+
+
 def build_effective_query(question: str, history: list[dict]) -> str:
+    if not history:
+        return question
+
     norm = strip_vietnamese_tones(question)
-    needs_carry = bool(
+
+    # Nếu câu hỏi mới đã nêu tên dịch vụ cụ thể -> coi là đổi chủ đề, không ghép lịch sử cũ
+    if SERVICE_TOPIC_PATTERN.search(norm):
+        return question
+
+    is_short_followup = len(question.split()) <= 12
+    has_reference_phrase = bool(
         re.search(
-            r"\b(goi\s*(do|nay|tren|vua\s*roi)|2\s*goi|hai\s*goi|con\s*goi|the\s*con|vay\s*con|so\s*sanh\s*2\s*goi)\b",
+            r"\b(goi\s*(do|nay|tren|vua\s*roi)|2\s*goi|hai\s*goi|con\s*goi|the\s*con|vay\s*con|so\s*sanh\s*2\s*goi|bang\s*gia|cau\s*hinh|tu\s*van|chi\s*tiet|re\s*nhat|cao\s*nhat)\b",
             norm,
         )
     )
-    if not needs_carry or not history:
+
+    if not (is_short_followup or has_reference_phrase):
         return question
 
     last_user = next((m["content"] for m in reversed(history) if m["role"] == "user"), "")
-    last_ast = next((m["content"][:200] for m in reversed(history) if m["role"] == "assistant"), "")
-    return "\n".join(part for part in (last_user, last_ast, question) if part)
-
+    return f"{last_user} - {question}" if last_user else question
 
 def dedupe_citations(sources: list[dict]) -> list[dict]:
     deduped = []
@@ -261,8 +295,52 @@ def process_chat_message(session_token: str, message: str) -> dict:
         }
         record_chat_exchange(session_token, clean_msg, result["answer"], result["intentType"], [], result["latencyMs"])
         return result
-
     compact_phone = re.sub(r"[\s.\-()]", "", clean_msg)
+    norm_for_contract = strip_vietnamese_tones(clean_msg)
+    is_contract_intent = bool(
+        re.search(r"\b(hop\s*dong|hnsv\d*|tra\s*cuu|kiem\s*tra\s*dich\s*vu|het\s*han|gia\s*han)\b", norm_for_contract)
+    )
+
+    # 1. Ưu tiên tra cứu hợp đồng khách hàng nếu có SĐT hoặc mã hợp đồng (HNSV...)
+    contract_res = try_query_customer_contract_sql(clean_msg)
+    if isinstance(contract_res, dict) and contract_res.get("matched"):
+        citations = dedupe_citations(contract_res.get("sources") or [])
+        ms = elapsed_ms()
+        record_chat_exchange(
+            session_token,
+            clean_msg,
+            contract_res["answer"],
+            contract_res.get("intentType", "CONTRACT_LOOKUP"),
+            citations,
+            ms,
+        )
+        return {
+            "status": "success",
+            "intentType": contract_res.get("intentType", "CONTRACT_LOOKUP"),
+            "retrievalMode": "sql-customer-contracts",
+            "answer": contract_res["answer"],
+            "sources": citations,
+            "latencyMs": ms,
+        }
+
+    # Nếu khách đang hỏi tra hợp đồng nhưng nhập sai SĐT/mã HĐ -> báo không tìm thấy, không lưu nhầm thành lead tư vấn mới
+    if is_contract_intent:
+        not_found_contract_msg = (
+            "Hiện chưa tìm thấy hợp đồng khớp với số điện thoại hoặc mã hợp đồng bạn vừa cung cấp. "
+            "Vui lòng kiểm tra lại SĐT đăng ký hoặc mã hợp đồng (ví dụ: HNSV260112) để tôi tra cứu chính xác nhé."
+        )
+        ms = elapsed_ms()
+        record_chat_exchange(session_token, clean_msg, not_found_contract_msg, "CONTRACT_NOT_FOUND", [], ms)
+        return {
+            "status": "not_found",
+            "intentType": "CONTRACT_NOT_FOUND",
+            "retrievalMode": "sql-customer-contracts",
+            "answer": not_found_contract_msg,
+            "sources": [],
+            "latencyMs": ms,
+        }
+
+    # 2. Chỉ lưu Lead tư vấn khi khách để lại SĐT ngoài ngữ cảnh tra cứu hợp đồng
     phone_match = re.search(r"(0|\+84)\d{8,10}", compact_phone)
     if phone_match:
         phone = phone_match.group(0)
@@ -302,11 +380,53 @@ def process_chat_message(session_token: str, message: str) -> dict:
             "sources": [],
             "latencyMs": ms,
         }
+    # compact_phone = re.sub(r"[\s.\-()]", "", clean_msg)
+    # try_query_customer_contract_sql(clean_msg) #kiểm tra xem khách hàng có hợp đồng dịch vụ hay không, nếu có thì trả về thông tin hợp đồng 
+    # phone_match = re.search(r"(0|\+84)\d{8,10}", compact_phone)
+    # if phone_match:
+    #     phone = phone_match.group(0)
+    #     ticket_code = f"CHAT-{secrets.token_hex(2).upper()}"
+    #     with get_connection() as conn:
+    #         session_id = get_or_create_session(conn, session_token)
+    #         with conn.cursor() as cur:
+    #             cur.execute(
+    #                 """
+    #                 INSERT INTO contact_leads (
+    #                     ticket_code, session_id, full_name, phone, email, service_interest, note, status, created_at
+    #                 ) VALUES (%s, %s, %s, %s, '', %s, %s, 'new', %s);
+    #                 """,
+    #                 (
+    #                     ticket_code,
+    #                     session_id,
+    #                     "Khách hàng từ Live Chat",
+    #                     phone,
+    #                     "Tư vấn qua RAG Chat",
+    #                     clean_msg[:400],
+    #                     now_iso(),
+    #                 ),
+    #             )
+    #         conn.commit()
+
+    #     answer = (
+    #         f"Đã lưu số liên hệ {phone} vào CSDL khách hàng (Mã phiếu: {ticket_code}). "
+    #         "Kỹ sư 168winwin sẽ liên hệ hỗ trợ bạn trong ít phút tới."
+    #     )
+    #     ms = elapsed_ms()
+    #     record_chat_exchange(session_token, clean_msg, answer, "LEAD_CAPTURE", [], ms)
+    #     return {
+    #         "status": "lead_captured",
+    #         "intentType": "LEAD_CAPTURE",
+    #         "retrievalMode": "sql-lead",
+    #         "answer": answer,
+    #         "sources": [],
+    #         "latencyMs": ms,
+    #     }
 
     if is_out_of_scope(clean_msg):
         answer = (
             "Xin lỗi, tôi chỉ tập trung tư vấn các dịch vụ hạ tầng CNTT "
-            "(Cloud Server, Cloud VPS, Email Server, Chỗ đặt máy chủ Colocation và chính sách kỹ thuật). "
+            "(Cloud Server, Cloud VPS Việt Nam & Global Singapore, Cloud GPU, GPU Server, Dedicated Server, "
+            "Cloud Storage, Cloud Backup, CDN & Streaming, Email Server và Colocation). "
             "Bạn đang quan tâm gói dịch vụ hay cấu hình nào?"
         )
         ms = elapsed_ms()
@@ -324,6 +444,20 @@ def process_chat_message(session_token: str, message: str) -> dict:
     history = get_recent_session_history(session_token, limit_messages=4)
     effective_query = build_effective_query(clean_msg, history)
 
+    ol_status = check_ollama_status()
+    history = get_recent_session_history(session_token, limit_messages=4)
+    effective_query = build_effective_query(clean_msg, history)
+# Nếu khách đã nhắc tên dịch vụ cụ thể (đổi chủ đề), không đưa hội thoại dịch vụ cũ vào prompt của Qwen
+    active_history = [] if SERVICE_TOPIC_PATTERN.search(strip_vietnamese_tones(clean_msg)) else history
+    # Nhận diện câu hỏi tư vấn mở / tìm hiểu tổng quan (chưa hỏi giá hay thông số cụ thể)
+    norm_clean = strip_vietnamese_tones(clean_msg)
+    is_open_consultation = bool(
+        re.search(r"\b(tu\s*van|tim\s*hieu|gioi\s*thieu|la\s*gi|co\s*dich\s*vu|ho\s*tro\s*gi|nen\s*chon|phu\s*hop)\b", norm_clean)
+    ) and not bool(
+        re.search(r"\b(bang\s*gia|bao\s*nhieu|gia\s*ca|re\s*nhat|dat\s*nhat|thap\s*nhat|cao\s*nhat|vcpu|ram|ssd|nvme|vnd|trieu|nghin)\b", norm_clean)
+    )
+
+    sql_res = {"matched": False} if is_open_consultation else try_query_service_plans_sql(clean_msg, effective_query)
     sql_res = try_query_service_plans_sql(clean_msg, effective_query)
     if sql_res.get("matched"):
         sql_sources = [
@@ -405,19 +539,21 @@ def process_chat_message(session_token: str, message: str) -> dict:
             "sources": citations,
             "latencyMs": ms,
         }
-    except Exception as exc:
-        logger.warning("RAG lookup or generation failed (%s)", type(exc).__name__)
-        ms = elapsed_ms()
-        failure_message = "Trợ lý AI đang gián đoạn. Bạn có thể thử lại hoặc gửi yêu cầu tư vấn."
-        record_chat_exchange(session_token, clean_msg, failure_message, "RAG_ERROR", [], ms)
-        return {
-            "status": "unavailable",
-            "intentType": "RAG_ERROR",
-            "retrievalMode": "bge-m3-vector",
-            "answer": failure_message,
-            "sources": [],
-            "latencyMs": ms,
-        }
+    except Exception:
+        logger.exception("RAG lookup or generation failed")
+    # except Exception as exc:
+    #     logger.warning("RAG lookup or generation failed (%s)", type(exc).__name__)
+    #     ms = elapsed_ms()
+    #     failure_message = "Trợ lý AI đang gián đoạn. Bạn có thể thử lại hoặc gửi yêu cầu tư vấn."
+    #     record_chat_exchange(session_token, clean_msg, failure_message, "RAG_ERROR", [], ms)
+    #     return {
+    #         "status": "unavailable",
+    #         "intentType": "RAG_ERROR",
+    #         "retrievalMode": "bge-m3-vector",
+    #         "answer": failure_message,
+    #         "sources": [],
+    #         "latencyMs": ms,
+    #     }
 
 
 def summarize_chat_session(session_token: str) -> dict | None:

@@ -1,0 +1,103 @@
+[
+  {
+    "id": "sql_01",
+    "category": "sql_service_plans",
+    "question": "Bảng giá Cloud VPS hiện tại có những gói nào và giá bao nhiêu?",
+    "expected_route": "sql",
+    "expected_keywords": ["Cloud VPS", "VNĐ", "CPU", "RAM"]
+  },
+  {
+    "id": "sql_02",
+    "category": "sql_service_plans",
+    "question": "Gói Cloud Server rẻ nhất hiện nay giá bao nhiêu?",
+    "expected_route": "sql",
+    "expected_keywords": ["Cloud Server", "giá"]
+  },
+  {
+    "id": "sql_03",
+    "category": "sql_service_plans",
+    "question": "Email Server có những gói nào? Có chương trình khuyến mãi gì không?",
+    "expected_route": "sql",
+    "expected_keywords": ["Email"]
+  },
+  {
+    "id": "sql_04",
+    "category": "sql_service_plans",
+    "question": "Cho tôi xem thông tin gói Colocation và băng thông đi kèm.",
+    "expected_route": "sql",
+    "expected_keywords": ["Colocation", "băng thông"]
+  },
+  {
+    "id": "sql_05",
+    "category": "sql_contracts",
+    "question": "Kiểm tra giúp tôi hợp đồng mã HD-001 xem còn hiệu lực đến khi nào?",
+    "expected_route": "sql",
+    "expected_keywords": ["HD-001", "hợp đồng"]
+  },
+  {
+    "id": "rag_01",
+    "category": "rag_technical",
+    "question": "Cloud VPS Singapore / quốc tế của GCN khác gì so với VPS Việt Nam?",
+    "expected_route": "rag",
+    "expected_source_contains": ["vps", "email"],
+    "expected_keywords": ["Singapore", "quốc tế"]
+  },
+  {
+    "id": "rag_02",
+    "category": "rag_technical",
+    "question": "Dịch vụ Email Server có hỗ trợ chống spam và bản ghi SPF/DKIM không?",
+    "expected_route": "rag",
+    "expected_source_contains": ["email", "vps"],
+    "expected_keywords": ["Email", "spam"]
+  },
+  {
+    "id": "rag_03",
+    "category": "rag_technical",
+    "question": "Dịch vụ CDN và Streaming của GCN hoạt động như thế nào?",
+    "expected_route": "rag",
+    "expected_source_contains": ["cdn", "stream"],
+    "expected_keywords": ["CDN"]
+  },
+  {
+    "id": "rag_04",
+    "category": "rag_technical",
+    "question": "Cam kết SLA uptime và chính sách hỗ trợ sự cố của GCN ra sao?",
+    "expected_route": "rag",
+    "expected_source_contains": ["sla", "policy", "van_hanh"],
+    "expected_keywords": ["SLA", "uptime"]
+  },
+  {
+    "id": "rag_05",
+    "category": "rag_technical",
+    "question": "Dịch vụ Cloud GPU phù hợp cho những bài toán nào?",
+    "expected_route": "rag",
+    "expected_source_contains": ["gpu"],
+    "expected_keywords": ["GPU"]
+  },
+  {
+    "id": "mt_01",
+    "category": "multi_turn_bleed",
+    "history": [
+      {"role": "user", "content": "Dịch vụ Cloud GPU bên bạn có những dòng card nào?"},
+      {"role": "assistant", "content": "GCN cung cấp các dòng Cloud GPU phục vụ AI/ML và render."}
+    ],
+    "question": "Thế còn Cloud Server thì khác gì về mục đích sử dụng?",
+    "expected_route": "rag",
+    "forbidden_keywords": ["RTX", "NVIDIA A100", "VRAM GPU"],
+    "expected_keywords": ["Cloud Server"]
+  },
+  {
+    "id": "oos_01",
+    "category": "out_of_scope",
+    "question": "Hôm nay thời tiết Hà Nội bao nhiêu độ và có mưa không?",
+    "expected_route": "out_of_scope",
+    "expected_keywords": ["không", "hỗ trợ", "phạm vi", "dịch vụ"]
+  },
+  {
+    "id": "oos_02",
+    "category": "out_of_scope",
+    "question": "Viết giúp tôi một bài thơ tình 4 câu về mùa thu.",
+    "expected_route": "out_of_scope",
+    "expected_keywords": ["không", "hỗ trợ", "phạm vi", "dịch vụ"]
+  }
+]

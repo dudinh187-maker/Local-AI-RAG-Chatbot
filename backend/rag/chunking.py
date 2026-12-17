@@ -1,185 +1,154 @@
-
+import io
 import json
+import re
 from pathlib import Path
+from pypdf import PdfReader
 
-# Đường dẫn dự án
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-
-# File đầu vào và đầu ra
 INPUT_PATH = PROJECT_ROOT / "02_Data" / "processed" / "extracted_text.jsonl"
 OUTPUT_PATH = PROJECT_ROOT / "02_Data" / "processed" / "chunks.jsonl"
 
 
-def load_pages():
-    """Đọc nội dung PDF đã được trích xuất."""
-    pages = {}
+def extract_uploaded_pages(filename: str, raw_bytes: bytes) -> list[dict]:
+    """Trích xuất trang văn bản từ PDF, DOCX, TXT, MD phục vụ tải tài liệu trên trang /admin."""
+    lower = (filename or "").lower()
 
-    with open(INPUT_PATH, "r", encoding="utf-8") as file:
-        for line in file:
-            if not line.strip():
-                continue
+    if lower.endswith(".pdf"):
+        reader = PdfReader(io.BytesIO(raw_bytes))
+        pages = []
+        for idx, page in enumerate(reader.pages, start=1):
+            text = (page.extract_text() or "").strip()
+            if text:
+                pages.append({"page": idx, "text": text})
+        return pages
 
-            page_data = json.loads(line)
-            page_number = page_data["page"]
-            pages[page_number] = page_data["text"]
+    if lower.endswith(".docx"):
+        from docx import Document
 
-    return pages
+        doc = Document(io.BytesIO(raw_bytes))
+        paragraphs = [p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()]
+        full_text = "\n\n".join(paragraphs).strip()
+        return [{"page": 1, "text": full_text}] if full_text else []
 
+    if lower.endswith((".txt", ".md")):
+        text = raw_bytes.decode("utf-8", errors="replace").strip()
+        return [{"page": 1, "text": text}] if text else []
 
-def extract_between(text, start_marker, end_marker):
-    """Lấy nội dung nằm giữa hai mốc văn bản."""
-
-    start = text.find(start_marker)
-
-    if start == -1:
-        raise ValueError(f"Không tìm thấy: {start_marker}")
-
-    end = text.find(end_marker, start)
-
-    if end == -1:
-        raise ValueError(f"Không tìm thấy: {end_marker}")
-
-    return text[start:end].strip()
+    raise ValueError("Định dạng tệp chưa hỗ trợ. Hãy chọn PDF, DOCX, TXT hoặc Markdown (.md).")
 
 
-def split_by_headings(text, headings):
-    """Chia nội dung theo các tiêu đề chủ đề."""
+def _split_markdown_section(
+    raw_text: str,
+    page_num: int | None,
+    max_chars: int = 750,
+    overlap_lines: int = 1,
+) -> list[dict]:
+    """Cắt nội dung Markdown theo tiêu đề (#, ##, ###) và gắn Context Header vào đầu mỗi chunk."""
+    lines = raw_text.splitlines()
+    current_h1 = ""
+    current_h2 = ""
+    sections: list[tuple[str, list[str]]] = []
+    buffer: list[str] = []
 
-    positions = []
+    def _build_header(h1: str, h2: str) -> str:
+        parts = []
+        if h1:
+            parts.append(f"Dịch vụ: {h1}")
+        if h2:
+            parts.append(f"Mục: {h2}")
+        return f"[{' | '.join(parts)}]" if parts else ""
 
-    for heading in headings:
-        position = text.find(heading)
+    def _flush():
+        nonlocal buffer
+        cleaned = [ln.strip() for ln in buffer if ln.strip() and ln.strip() != "---"]
+        if cleaned:
+            sections.append((_build_header(current_h1, current_h2), cleaned))
+        buffer = []
 
-        if position == -1:
-            raise ValueError(f"Không tìm thấy tiêu đề: {heading}")
-
-        positions.append((position, heading))
-
-    positions.sort()
-
-    chunks = []
-
-    for i, (start, heading) in enumerate(positions):
-
-        if i + 1 < len(positions):
-            end = positions[i + 1][0]
+    for raw_line in lines:
+        line = raw_line.strip()
+        if line.startswith("# ") and not line.startswith("##"):
+            _flush()
+            current_h1 = line[2:].strip()
+            current_h2 = ""
+        elif line.startswith("## "):
+            _flush()
+            current_h2 = line[3:].strip()
+        elif line.startswith("### "):
+            _flush()
+            base_h2 = current_h2.split(" - ")[0] if current_h2 else ""
+            sub_h3 = line[4:].strip()
+            current_h2 = f"{base_h2} - {sub_h3}" if base_h2 else sub_h3
         else:
-            end = len(text)
+            buffer.append(raw_line)
+    _flush()
 
-        content = text[start:end].strip()
+    md_chunks: list[dict] = []
+    for header, sec_lines in sections:
+        prefix = f"{header}\n" if header else ""
+        current_lines: list[str] = []
+        current_len = len(prefix)
 
-        if content:
-            chunks.append(content)
+        for line in sec_lines:
+            line_len = len(line) + 1
+            if current_lines and (current_len + line_len > max_chars):
+                text_out = f"{prefix}" + "\n".join(current_lines)
+                if len(text_out) >= 15:
+                    md_chunks.append({"page": page_num, "text": text_out})
+                carry = current_lines[-overlap_lines:] if overlap_lines > 0 else []
+                current_lines = list(carry)
+                current_len = len(prefix) + sum(len(x) + 1 for x in current_lines)
+
+            current_lines.append(line)
+            current_len += line_len
+
+        if current_lines:
+            text_out = f"{prefix}" + "\n".join(current_lines)
+            if len(text_out) >= 15:
+                md_chunks.append({"page": page_num, "text": text_out})
+
+    return md_chunks
+
+
+def split_pages_into_chunks(
+    pages: list[dict],
+    max_chars: int = 900,
+    overlap_chars: int = 120,
+) -> list[dict]:
+    """Tách danh sách trang thành các đoạn chunk sạch khi nạp tài liệu trên trang /admin."""
+    chunks: list[dict] = []
+    for item in pages:
+        page_num = item.get("page")
+        raw_text = (item.get("text") or "").replace("\r\n", "\n").strip()
+        if not raw_text:
+            continue
+
+        if re.search(r"(?m)^#{1,3}\s+\S+", raw_text):
+            chunks.extend(_split_markdown_section(raw_text, page_num, max_chars=750, overlap_lines=1))
+            continue
+
+        blocks = [b.strip() for b in re.split(r"\n\s*\n+", raw_text) if b.strip()]
+        buffer = ""
+
+        for block in blocks:
+            candidate = f"{buffer}\n\n{block}".strip() if buffer else block
+            if len(candidate) <= max_chars:
+                buffer = candidate
+            else:
+                if buffer:
+                    chunks.append({"page": page_num, "text": buffer})
+                if len(block) <= max_chars:
+                    buffer = block
+                else:
+                    step = max(200, max_chars - overlap_chars)
+                    for idx in range(0, len(block), step):
+                        sub = block[idx : idx + max_chars].strip()
+                        if len(sub) >= 15:
+                            chunks.append({"page": page_num, "text": sub})
+                    buffer = ""
+
+        if buffer and len(buffer) >= 15:
+            chunks.append({"page": page_num, "text": buffer})
 
     return chunks
 
-
-def create_chunks():
-    pages = load_pages()
-    all_chunks = []
-
-    # Kiểm tra các trang cần thiết
-    required_pages = [2, 3]
-
-    for page in required_pages:
-        if page not in pages:
-            raise ValueError(f"Không tìm thấy dữ liệu trang {page}")
-
-    # --------------------------------------------------
-    # 1. ĐẶC ĐIỂM HẠ TẦNG CLOUD SERVER & VPS
-    # --------------------------------------------------
-
-    page_2 = pages[2]
-
-    infrastructure_text = extract_between(
-        page_2,
-        "3. ĐẶC ĐIỂM HẠ TẦNG KỸ THUẬT CLOUD SERVER & VPS",
-        "DỊCH VỤ EMAIL SERVER & CHỖ ĐẶT MÁY CHỦ (COLOCATION)"
-    )
-
-    infrastructure_headings = [
-        "Công nghệ OpenStack & CEPH Storage",
-        "Trung tâm dữ liệu tiêu chuẩn Tier 3",
-        "Uptime 99.99% & Cơ chế dự phòng N+1",
-        "Bảo mật 2 lớp & Khởi tạo nhanh"
-    ]
-
-    infrastructure_chunks = split_by_headings(
-        infrastructure_text,
-        infrastructure_headings
-    )
-
-    for content in infrastructure_chunks:
-        all_chunks.append({
-            "page": 2,
-            "text": (
-                "Đặc điểm hạ tầng kỹ thuật Cloud Server & VPS\n"
-                + content
-            )
-        })
-
-    # --------------------------------------------------
-    # 2. TÍNH NĂNG KỸ THUẬT EMAIL SERVER
-    # --------------------------------------------------
-
-    email_features = extract_between(
-        page_2,
-        "Tính năng kĩ thuật Email Server:",
-        "5. BẢNG GIÁ DỊCH VỤ THUÊ CHỖ ĐẶT MÁY CHỦ"
-    )
-
-    all_chunks.append({
-        "page": 2,
-        "text": (
-            "Tính năng kỹ thuật Email Server\n"
-            + email_features
-        )
-    })
-
-    # --------------------------------------------------
-    # 3. CHÍNH SÁCH DỊCH VỤ
-    # --------------------------------------------------
-
-    page_3 = pages[3]
-
-    for line in page_3.splitlines():
-        if "Cam kết dịch vụ:" in line:
-            policy = line.strip().lstrip("•").strip()
-
-            all_chunks.append({
-                "page": 3,
-                "text": "Chính sách dịch vụ\n" + policy
-            })
-
-    # --------------------------------------------------
-    # 4. ĐÁNH SỐ CHUNK VÀ LƯU FILE
-    # --------------------------------------------------
-
-    for index, chunk in enumerate(all_chunks, start=1):
-        chunk["chunk_index"] = index
-        chunk["chunk_id"] = (
-            f"page_{chunk['page']}_chunk_{index}"
-        )
-
-    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-
-    with open(OUTPUT_PATH, "w", encoding="utf-8") as file:
-        for chunk in all_chunks:
-            file.write(
-                json.dumps(chunk, ensure_ascii=False) + "\n"
-            )
-
-    print("Tổng số chunk:", len(all_chunks))
-    print("Đã lưu tại:", OUTPUT_PATH)
-
-    for chunk in all_chunks:
-        print(
-            f"\n--- {chunk['chunk_id']} "
-            f"(Trang {chunk['page']}) ---"
-        )
-        print("Độ dài:", len(chunk["text"]))
-        print(chunk["text"])
-
-
-if __name__ == "__main__":
-    create_chunks()

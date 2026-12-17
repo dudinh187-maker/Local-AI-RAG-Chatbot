@@ -1,24 +1,18 @@
 import csv
-import io
 import json
-import math
 import os
-import re
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 import psycopg
-import requests
 from dotenv import load_dotenv
-from pypdf import PdfReader
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_DIR = PROJECT_ROOT / "backend"
 
-# Đảm bảo các file gốc trong backend/rag/ (dùng `from rag...`, `from database...`)
-# hoạt động nguyên vẹn mà không cần sửa bất kỳ dòng nào của nhánh main.
+# Đảm bảo các module trong backend/rag/ hoạt động nguyên vẹn với cấu trúc import `from rag...`
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
@@ -30,21 +24,35 @@ if PG_ENV_PATH.exists():
 if ROOT_ENV_PATH.exists():
     load_dotenv(ROOT_ENV_PATH, override=False)
 
-# Thiết lập giá trị mặc định khớp với docker-compose.yml của nhóm trên main
+# Giá trị mặc định khớp với cấu hình PostgreSQL của dự án
 os.environ.setdefault("DB_HOST", "127.0.0.1")
 os.environ.setdefault("DB_PORT", "5433")
 os.environ.setdefault("DB_NAME", "rag_chatbot")
 os.environ.setdefault("DB_USER", "postgres")
 os.environ.setdefault("DB_PASSWORD", "123456")
 
-from database.connection import get_connection as _base_get_connection  # noqa: E402
-from rag.embedding import MODEL_NAME as DEFAULT_EMBEDDING_MODEL  # noqa: E402
-from rag.embedding import create_embedding as _main_create_embedding  # noqa: E402
-from rag.generator import GENERATION_MODEL as DEFAULT_GENERATION_MODEL  # noqa: E402
-from rag.generator import SYSTEM_PROMPT  # noqa: E402
+# Re-export trực tiếp các module lõi từ thư mục backend/rag/ để FastAPI (chat_service, rag_admin_service)
+# sử dụng thống nhất một nguồn xử lý duy nhất (Single Source of Truth).
+from rag.chunking import (  # noqa: E402, F401
+    extract_uploaded_pages,
+    split_pages_into_chunks,
+)
+from rag.embedding import (  # noqa: E402, F401
+    MODEL_NAME as DEFAULT_EMBEDDING_MODEL,
+    create_embedding,
+    create_embeddings_batch,
+)
+from rag.generator import (  # noqa: E402, F401
+    GENERATION_MODEL as DEFAULT_GENERATION_MODEL,
+    SYSTEM_PROMPT,
+    generate_answer as generate_rag_answer,
+)
 from rag.pipeline import answer_question as _main_answer_question  # noqa: E402
-from rag.retriever import SIMILARITY_THRESHOLD, TOP_K  # noqa: E402
-from rag.retriever import retrieve as _main_retrieve  # noqa: E402
+from rag.retriever import (  # noqa: E402, F401
+    SIMILARITY_THRESHOLD,
+    TOP_K,
+    retrieve as retrieve_chunks,
+)
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL)
@@ -148,8 +156,8 @@ def detect_pgvector_column(conn, refresh: bool = False) -> bool:
 
 def ensure_schema_and_seed() -> None:
     """
-    Tự động bổ sung bảng/cột còn thiếu so với 02_Data/schema.sql (an toàn, không xóa dữ liệu)
-    và tự nạp 20 gói dịch vụ + 8 đoạn RAG mẫu từ 02_Data/processed/ nếu bảng đang trống (0 dòng).
+    Tự động bổ sung bảng/cột còn thiếu so với schema chuẩn (an toàn, không xóa dữ liệu)
+    và tự nạp dữ liệu mẫu từ 02_Data/processed/ nếu bảng đang trống (0 dòng).
     """
     with get_connection() as conn:
         has_vector_ext = False
@@ -402,291 +410,24 @@ def _seed_if_empty(conn, has_pgvector: bool) -> None:
                 conn.commit()
 
 
-def create_embedding(text: str) -> list[float]:
-    cleaned = (text or "").strip()
-    if not cleaned:
-        raise ValueError("Nội dung cần tạo embedding không được để trống.")
-    if OLLAMA_BASE_URL in ("http://127.0.0.1:11434", "http://localhost:11434") and EMBEDDING_MODEL == DEFAULT_EMBEDDING_MODEL:
-        vec = _main_create_embedding(cleaned)
-    else:
-        resp = requests.post(
-            f"{OLLAMA_BASE_URL}/api/embed",
-            json={"model": EMBEDDING_MODEL, "input": cleaned, "keep_alive": "30m"},
-            timeout=120,
-        )
-        resp.raise_for_status()
-        vec = resp.json()["embeddings"][0]
-    if len(vec) != 1024:
-        raise ValueError(f"Vector không đúng 1024 chiều: {len(vec)}")
-    return vec
-
-
-def create_embeddings_batch(texts: list[str]) -> list[list[float] | None]:
-    if not texts:
-        return []
-    try:
-        resp = requests.post(
-            f"{OLLAMA_BASE_URL}/api/embed",
-            json={"model": EMBEDDING_MODEL, "input": texts, "keep_alive": "30m"},
-            timeout=120,
-        )
-        resp.raise_for_status()
-        embeddings = resp.json().get("embeddings") or []
-        return [
-            embeddings[i] if i < len(embeddings) and isinstance(embeddings[i], list) and len(embeddings[i]) == 1024 else None
-            for i in range(len(texts))
-        ]
-    except Exception:
-        return [None for _ in texts]
-
-
-def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
-    if not vec_a or not vec_b or len(vec_a) != len(vec_b):
-        return 0.0
-    dot = sum(a * b for a, b in zip(vec_a, vec_b))
-    norm_a = sum(a * a for a in vec_a)
-    norm_b = sum(b * b for b in vec_b)
-    if norm_a == 0.0 or norm_b == 0.0:
-        return 0.0
-    return dot / (math.sqrt(norm_a) * math.sqrt(norm_b))
-
-
-def retrieve_chunks(question: str, include_draft: bool = False) -> dict:
-    """
-    Gọi trực tiếp `rag.retriever.retrieve` gốc của nhóm khi dùng pgvector;
-    tự động chuyển sang JSONB Cosine Similarity nếu chạy PostgreSQL cục bộ không có extension vector.
-    """
-    with get_connection() as conn:
-        has_pgvector = detect_pgvector_column(conn)
-
-    if has_pgvector and OLLAMA_BASE_URL in ("http://127.0.0.1:11434", "http://localhost:11434"):
-        return _main_retrieve(question, include_draft=include_draft)
-
-    if not question or not question.strip():
-        raise ValueError("Câu hỏi không được để trống.")
-
-    question_embedding = create_embedding(question)
-    results = []
-
-    with get_connection() as conn:
-        if has_pgvector:
-            from pgvector import Vector
-            from pgvector.psycopg import register_vector
-
-            register_vector(conn)
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT
-                        rc.chunk_id,
-                        rd.file_name,
-                        rc.chunk_index,
-                        rc.source_page,
-                        rc.chunk_content,
-                        1 - (rc.embedding <=> %s) AS similarity
-                    FROM rag_chunks rc
-                    JOIN rag_documents rd ON rc.document_id = rd.document_id
-                    WHERE (%s OR rd.status = 'approved')
-                      AND rc.embedding IS NOT NULL
-                    ORDER BY rc.embedding <=> %s::vector
-                    LIMIT %s;
-                    """,
-                    (Vector(question_embedding), include_draft, Vector(question_embedding), TOP_K),
-                )
-                for row in cur.fetchall():
-                    results.append(
-                        {
-                            "chunk_id": row[0],
-                            "file_name": row[1],
-                            "chunk_index": row[2],
-                            "source_page": row[3],
-                            "text": row[4],
-                            "similarity": round(float(row[5]), 4),
-                        }
-                    )
-        else:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT
-                        rc.chunk_id,
-                        rd.file_name,
-                        rc.chunk_index,
-                        rc.source_page,
-                        rc.chunk_content,
-                        rc.embedding_json
-                    FROM rag_chunks rc
-                    JOIN rag_documents rd ON rc.document_id = rd.document_id
-                    WHERE (%s OR rd.status = 'approved')
-                      AND rc.embedding_json IS NOT NULL;
-                    """,
-                    (include_draft,),
-                )
-                scored = []
-                for row in cur.fetchall():
-                    raw_emb = row[5]
-                    emb = json.loads(raw_emb) if isinstance(raw_emb, str) else raw_emb
-                    sim = _cosine_similarity(question_embedding, emb) if isinstance(emb, list) and len(emb) == 1024 else 0.0
-                    scored.append(
-                        {
-                            "chunk_id": row[0],
-                            "file_name": row[1],
-                            "chunk_index": row[2],
-                            "source_page": row[3],
-                            "text": row[4],
-                            "similarity": round(float(sim), 4),
-                        }
-                    )
-                scored.sort(key=lambda item: item["similarity"], reverse=True)
-                results = scored[:TOP_K]
-
-    relevant = [item for item in results if item["similarity"] >= SIMILARITY_THRESHOLD]
-    if not relevant:
-        return {"status": "not_found", "answer": None, "sources": []}
-    return {"status": "success", "answer": None, "sources": relevant}
-
-
-def generate_rag_answer(
-    question: str,
-    retrieval_result: dict,
-    history: list[dict] | None = None,
-) -> dict:
-    """Sinh câu trả lời sử dụng nguyên bản SYSTEM_PROMPT từ rag.generator của nhóm, bổ sung ngữ cảnh hội thoại."""
-    if not question or not question.strip():
-        raise ValueError("Câu hỏi không được để trống.")
-    if not isinstance(retrieval_result, dict):
-        raise ValueError("retrieval_result phải là dictionary.")
-    if retrieval_result.get("status") != "success" or not retrieval_result.get("sources"):
-        return {"status": "not_found", "answer": None, "sources": []}
-
-    context_parts = []
-    for index, source in enumerate(retrieval_result["sources"], start=1):
-        context_parts.append(
-            f"\nNguồn {index}:\nTài liệu: {source['file_name']}\nTrang: {source.get('source_page')}\n\nNội dung:\n{source['text']}\n"
-        )
-    context = "\n".join(context_parts)
-    user_prompt = f"\nNGỮ CẢNH:\n{context}\n\nCÂU HỎI KHÁCH HÀNG:\n{question}\n\nHãy trả lời câu hỏi theo đúng các quy tắc đã đưa ra.\n"
-
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-    if history:
-        for turn in history[-4:]:
-            role = "assistant" if turn.get("role") == "assistant" else "user"
-            content = str(turn.get("content") or "")[:500]
-            if content:
-                messages.append({"role": role, "content": content})
-    messages.append({"role": "user", "content": user_prompt})
-
-    resp = requests.post(
-        f"{OLLAMA_BASE_URL}/api/chat",
-        json={
-            "model": GENERATION_MODEL,
-            "messages": messages,
-            "stream": False,
-            "keep_alive": "30m",
-            "options": {"temperature": 0, "num_ctx": 2048, "num_predict": 420},
-        },
-        timeout=180,
-    )
-    resp.raise_for_status()
-    answer = (resp.json().get("message", {}).get("content") or "").strip()
-    return {"status": "success", "answer": answer, "sources": retrieval_result["sources"]}
-
-
 def run_rag_pipeline(
     question: str,
     include_draft: bool = False,
     history: list[dict] | None = None,
 ) -> dict:
     """
-    Điều phối RAG: nếu không có history và đang dùng pgvector chuẩn, gọi trực tiếp `rag.pipeline.answer_question`
-    của nhánh main; nếu có history hoặc dùng JSONB cục bộ thì điều phối qua retrieve_chunks -> generate_rag_answer.
+    Cầu nối 100% luồng hỏi đáp RAG (cả lượt đầu tiên lẫn hội thoại đa lượt có history)
+    sang module `rag/pipeline.py`.
     """
-    with get_connection() as conn:
-        has_pgvector = detect_pgvector_column(conn)
-
-    if (
-        not history
-        and has_pgvector
-        and OLLAMA_BASE_URL in ("http://127.0.0.1:11434", "http://localhost:11434")
-        and GENERATION_MODEL == DEFAULT_GENERATION_MODEL
-    ):
-        return _main_answer_question(question, include_draft=include_draft)
-
-    retrieval_result = retrieve_chunks(question, include_draft=include_draft)
-    if retrieval_result.get("status") != "success" or not retrieval_result.get("sources"):
-        return {"status": "not_found", "answer": None, "sources": []}
-    return generate_rag_answer(question, retrieval_result, history=history)
-
-
-def extract_uploaded_pages(filename: str, raw_bytes: bytes) -> list[dict]:
-    """Trích xuất trang văn bản từ PDF, DOCX, TXT, MD phục vụ tải tài liệu trên trang /admin."""
-    lower = (filename or "").lower()
-
-    if lower.endswith(".pdf"):
-        reader = PdfReader(io.BytesIO(raw_bytes))
-        pages = []
-        for idx, page in enumerate(reader.pages, start=1):
-            text = (page.extract_text() or "").strip()
-            if text:
-                pages.append({"page": idx, "text": text})
-        return pages
-
-    if lower.endswith(".docx"):
-        from docx import Document
-
-        doc = Document(io.BytesIO(raw_bytes))
-        paragraphs = [p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()]
-        full_text = "\n\n".join(paragraphs).strip()
-        return [{"page": 1, "text": full_text}] if full_text else []
-
-    if lower.endswith((".txt", ".md")):
-        text = raw_bytes.decode("utf-8", errors="replace").strip()
-        return [{"page": 1, "text": text}] if text else []
-
-    raise ValueError("Định dạng tệp chưa hỗ trợ. Hãy chọn PDF, DOCX, TXT hoặc Markdown (.md).")
-
-
-def split_pages_into_chunks(
-    pages: list[dict],
-    max_chars: int = 900,
-    overlap_chars: int = 120,
-) -> list[dict]:
-    """Tách danh sách trang thành các đoạn chunk sạch khi nạp tài liệu trên trang /admin."""
-    chunks: list[dict] = []
-    for item in pages:
-        page_num = item.get("page")
-        raw_text = (item.get("text") or "").replace("\r\n", "\n").strip()
-        if not raw_text:
-            continue
-
-        blocks = [b.strip() for b in re.split(r"\n\s*\n+", raw_text) if b.strip()]
-        buffer = ""
-
-        for block in blocks:
-            candidate = f"{buffer}\n\n{block}".strip() if buffer else block
-            if len(candidate) <= max_chars:
-                buffer = candidate
-            else:
-                if buffer:
-                    chunks.append({"page": page_num, "text": buffer})
-                if len(block) <= max_chars:
-                    buffer = block
-                else:
-                    step = max(200, max_chars - overlap_chars)
-                    for idx in range(0, len(block), step):
-                        sub = block[idx : idx + max_chars].strip()
-                        if len(sub) >= 15:
-                            chunks.append({"page": page_num, "text": sub})
-                    buffer = ""
-
-        if buffer and len(buffer) >= 15:
-            chunks.append({"page": page_num, "text": buffer})
-
-    return chunks
+    return _main_answer_question(
+        question,
+        include_draft=include_draft,
+        history=history,
+    )
 
 
 def sync_missing_embeddings() -> dict:
-    """Tìm các dòng trong rag_chunks chưa có vector 1024 chiều và bổ sung bằng BGE-M3."""
+    """Tìm các dòng trong rag_chunks chưa có vector 1024 chiều và bổ sung bằng rag.embedding.create_embeddings_batch."""
     with get_connection() as conn:
         has_pgvector = detect_pgvector_column(conn)
         col_name = "embedding" if has_pgvector else "embedding_json"
