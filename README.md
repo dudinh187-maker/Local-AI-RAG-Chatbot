@@ -85,6 +85,24 @@ docker compose exec -T postgres psql -U rag_app -d rag_chatbot -v ON_ERROR_STOP=
 docker compose exec -T postgres psql -U rag_app -d rag_chatbot -c '\dt' -c "SELECT extversion FROM pg_extension WHERE extname = 'vector';"
 ```
 
+### Cập nhật đầy đủ 15 bảng (bổ sung 7 bảng mới từ sau 05/12/2026)
+
+Nếu database của bạn mới tạo theo `schema.sql` ở trên hoặc đang dùng bản database cũ từ trước ngày 05/12/2026, hãy chạy thêm tệp migration sau để tạo đủ **7 bảng mới** (`customer_profiles`, `support_tickets`, `unmet_service_notes`, `customer_contracts`, `ai_logs`, `ai_feedback`, `ai_evaluations`), cập nhật cột/ràng buộc cho `conversation_sessions`, `service_plans` và index HNSW (an toàn khi chạy lại nhiều lần, không mất dữ liệu cũ):
+
+```powershell
+docker compose cp backend/database/migrate_since_2026_12_05.sql postgres:/tmp/migrate_since_2026_12_05.sql
+docker compose exec -T postgres psql -U rag_app -d rag_chatbot -v ON_ERROR_STOP=1 -f /tmp/migrate_since_2026_12_05.sql
+docker compose exec -T postgres psql -U rag_app -d rag_chatbot -c '\dt'
+```
+
+- Nếu Docker/Postgres trên máy dùng tài khoản `postgres` thay vì `rag_app`, đổi `-U rag_app` thành `-U postgres` (hoặc chạy trực tiếp `psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5433 -U rag_app -d rag_chatbot -f backend/database/migrate_since_2026_12_05.sql`).
+- *(Tùy chọn)* Để nạp thêm 12 hợp đồng mẫu vào bảng `customer_contracts`, chạy tiếp:
+
+```powershell
+docker compose cp backend/database/seed_customer_contracts.sql postgres:/tmp/seed_customer_contracts.sql
+docker compose exec -T postgres psql -U rag_app -d rag_chatbot -v ON_ERROR_STOP=1 -f /tmp/seed_customer_contracts.sql
+```
+
 GitHub chứa mã nguồn và schema. Dữ liệu của mỗi máy nằm trong Docker volume của máy đó. Nếu cần dùng dữ liệu chung, lấy bản dữ liệu mẫu đã được nhóm duyệt.
 
 Để thử bảng giá trên database mới, có thể thêm một gói minh họa. Giá trong câu lệnh chỉ dùng cho demo.
@@ -126,6 +144,6 @@ Nếu `ollama list` báo không kết nối được, mở lại Ollama hoặc c
 
 1. Dừng backend bằng `Ctrl+C`, rồi chạy `git pull --ff-only`.
 2. Cài lại dependencies nếu `backend/requirements.txt` thay đổi. Bổ sung biến mới từ `.env.example` vào `.env` nếu bản cập nhật cần.
-3. Mở Docker Desktop và Ollama, chạy `docker compose up -d --wait`, rồi chạy `.\run_backend.bat`. Áp dụng SQL mới theo hướng dẫn của bản cập nhật nếu có.
+3. Mở Docker Desktop và Ollama, chạy `docker compose up -d --wait`. Nếu bản cập nhật có thay đổi schema (như lần bổ sung bảng từ sau 05/12/2026), chạy lại script migration ở mục 4 (`docker compose cp backend/database/migrate_since_2026_12_05.sql postgres:/tmp/migrate_since_2026_12_05.sql` rồi `docker compose exec -T postgres psql -U rag_app -d rag_chatbot -v ON_ERROR_STOP=1 -f /tmp/migrate_since_2026_12_05.sql`), sau đó chạy `.\run_backend.bat`.
 
 Khi ngừng làm việc, nhấn `Ctrl+C` ở terminal backend và chạy `docker compose stop`. Lệnh `docker compose down -v` xóa volume PostgreSQL, vì vậy chỉ dùng khi chủ động muốn xóa database thử nghiệm.
