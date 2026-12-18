@@ -2,6 +2,7 @@ import argparse
 import csv
 import json
 import math
+import os
 import statistics
 import time
 from datetime import datetime
@@ -11,9 +12,9 @@ from typing import Any, Dict, List
 import requests
 
 # ====== CẤU HÌNH MẶC ĐỊNH ======
-CHATBOT_API_URL = "http://127.0.0.1:3001/api/chat"  # Đổi đúng endpoint FastAPI của bạn
-OLLAMA_API_URL = "http://127.0.0.1:11434/api/chat"
-OLLAMA_MODEL = "qwen2.5:7b"  # Đổi đúng tên model Ollama bạn đang dùng
+CHATBOT_API_URL = os.getenv("CHATBOT_API_URL", "http://127.0.0.1:3001/api/chat")
+OLLAMA_API_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/") + "/api/chat"
+OLLAMA_MODEL = (os.getenv("GENERATION_MODEL") or "qwen2.5:7b").strip() or "qwen2.5:7b"
 
 
 def percentile(values: List[float], p: float) -> float:
@@ -101,8 +102,14 @@ def run_eval_against_api(eval_file: Path, api_url: str, tag: str) -> None:
             error = str(e)
         latency_s = time.perf_counter() - t0
 
-        answer = str(resp_json.get("answer") or resp_json.get("response") or "")
-        actual_route = str(resp_json.get("route") or resp_json.get("source_type") or "unknown").lower()
+        answer = str(resp_json.get("reply") or resp_json.get("answer") or resp_json.get("response") or "")
+        actual_route = str(
+            resp_json.get("retrievalMode")
+            or resp_json.get("intentType")
+            or resp_json.get("route")
+            or resp_json.get("source_type")
+            or "unknown"
+        ).lower()
         meta = resp_json.get("metrics") or resp_json.get("meta") or {}
 
         # Kiểm tra độ chính xác

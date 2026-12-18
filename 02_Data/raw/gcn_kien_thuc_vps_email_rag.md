@@ -47,7 +47,7 @@ Email doanh nghiệp là hệ thống thư điện tử sử dụng tên miền 
 - **Mức độ tin cậy:** Email doanh nghiệp tạo dựng niềm tin và hình ảnh chuyên nghiệp với đối tác; email cá nhân có mức độ uy tín thấp hơn trong giao dịch thương mại.
 
 ## Các nền tảng giải pháp Email doanh nghiệp phổ biến
-- **Dịch vụ Email Hosting / Email Server chuyên dụng (như dịch vụ Email Doanh Nghiệp tại GCN):** Tích hợp sẵn Antispam/Antivirus, hỗ trợ chuyển dữ liệu từ Google Workspace, toàn quyền quản trị và hỗ trợ Email Relay tích hợp vào website/ứng dụng với chi phí tối ưu.
+- **Dịch vụ Email Hosting / Email Server chuyên dụng (như dịch vụ Email Doanh Nghiệp tại 168winwin):** Tích hợp sẵn Antispam/Antivirus, hỗ trợ chuyển dữ liệu từ Google Workspace, toàn quyền quản trị và hỗ trợ Email Relay tích hợp vào website/ứng dụng với chi phí tối ưu.
 - **Google Workspace:** Giải pháp đám mây của Google tích hợp email theo tên miền cùng bộ công cụ văn phòng (Gmail, Drive, Docs, Meet...).
 - **Microsoft Exchange:** Nền tảng lưu trữ và quản lý email doanh nghiệp của Microsoft trên Exchange Server, đồng bộ chặt chẽ với bộ công cụ văn phòng Microsoft.
 - **MDaemon:** Giải pháp máy chủ mail đáp ứng đầy đủ nhu cầu quản trị cơ bản và hỗ trợ cấu hình IP riêng/máy chủ riêng.

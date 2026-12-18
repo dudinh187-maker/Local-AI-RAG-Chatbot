@@ -1,12 +1,6 @@
 import io
-import json
 import re
-from pathlib import Path
 from pypdf import PdfReader
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-INPUT_PATH = PROJECT_ROOT / "02_Data" / "processed" / "extracted_text.jsonl"
-OUTPUT_PATH = PROJECT_ROOT / "02_Data" / "processed" / "chunks.jsonl"
 
 
 def extract_uploaded_pages(filename: str, raw_bytes: bytes) -> list[dict]:
@@ -35,6 +29,36 @@ def extract_uploaded_pages(filename: str, raw_bytes: bytes) -> list[dict]:
         return [{"page": 1, "text": text}] if text else []
 
     raise ValueError("Định dạng tệp chưa hỗ trợ. Hãy chọn PDF, DOCX, TXT hoặc Markdown (.md).")
+
+
+def extract_between(text: str, start_marker: str, end_marker: str) -> str:
+    """Lấy nội dung nằm giữa hai mốc văn bản (kế thừa từ chunking.py gốc)."""
+    start = text.find(start_marker)
+    if start == -1:
+        raise ValueError(f"Không tìm thấy: {start_marker}")
+    end = text.find(end_marker, start)
+    if end == -1:
+        raise ValueError(f"Không tìm thấy: {end_marker}")
+    return text[start:end].strip()
+
+
+def split_by_headings(text: str, headings: list[str]) -> list[str]:
+    """Chia nội dung theo các tiêu đề chủ đề (kế thừa từ chunking.py gốc)."""
+    positions = []
+    for heading in headings:
+        pos = text.find(heading)
+        if pos == -1:
+            raise ValueError(f"Không tìm thấy tiêu đề: {heading}")
+        positions.append((pos, heading))
+
+    positions.sort()
+    chunks = []
+    for i, (start, _) in enumerate(positions):
+        end = positions[i + 1][0] if i + 1 < len(positions) else len(text)
+        content = text[start:end].strip()
+        if content:
+            chunks.append(content)
+    return chunks
 
 
 def _split_markdown_section(
@@ -115,8 +139,12 @@ def split_pages_into_chunks(
     max_chars: int = 900,
     overlap_chars: int = 120,
 ) -> list[dict]:
-    """Tách danh sách trang thành các đoạn chunk sạch khi nạp tài liệu trên trang /admin."""
+    """
+    Tách danh sách trang [{"page": int, "text": str}] thành các đoạn chunk sạch,
+    hỗ trợ tách theo tiêu đề Markdown (#, ##, ###) hoặc đoạn văn bản cho trang /admin (US-07).
+    """
     chunks: list[dict] = []
+
     for item in pages:
         page_num = item.get("page")
         raw_text = (item.get("text") or "").replace("\r\n", "\n").strip()
@@ -140,6 +168,7 @@ def split_pages_into_chunks(
                 if len(block) <= max_chars:
                     buffer = block
                 else:
+                    # Tách thêm các đoạn quá dài theo kích thước cửa sổ trượt
                     step = max(200, max_chars - overlap_chars)
                     for idx in range(0, len(block), step):
                         sub = block[idx : idx + max_chars].strip()
@@ -151,4 +180,3 @@ def split_pages_into_chunks(
             chunks.append({"page": page_num, "text": buffer})
 
     return chunks
-

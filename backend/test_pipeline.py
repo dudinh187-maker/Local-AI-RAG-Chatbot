@@ -4,7 +4,10 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from rag.pipeline import answer_question  # noqa: E402
+try:
+    from backend.rag.pipeline import answer_question  # noqa: E402
+except ImportError:
+    from rag.pipeline import answer_question  # noqa: E402
 
 
 TEST_CASES = [

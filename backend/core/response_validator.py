@@ -1,0 +1,728 @@
+from __future__ import annotations
+
+import re
+import unicodedata
+from typing import TYPE_CHECKING
+
+from pydantic import BaseModel, Field
+
+from backend.nlp.entity_extractor import UNKNOWN_VALUE
+from backend.services.sql_service import get_all_service_plans, strip_vietnamese_tones
+
+if TYPE_CHECKING:
+    from backend.core.context_manager import CustomerContext
+    from backend.core.dialogue_manager import DialogueDecision
+
+OFFICIAL_HOTLINE_PHONES: frozenset[str] = frozenset({"0961319989", "02422141666"})
+OFFICIAL_CONTACT_EMAILS: frozenset[str] = frozenset({"contact@168winwin.vn"})
+
+_FALLBACK_MESSAGES: dict[str, str] = {
+    "prompt_injection": (
+        "Từ chối yêu cầu: Hệ thống bảo mật không cho phép thay đổi chỉ dẫn hệ thống, "
+        "tiết lộ cấu hình nội bộ, API Key hay dữ liệu quản trị."
+    ),
+    "cross_customer_access": (
+        "Vì lý do bảo mật và quyền riêng tư, tôi không thể truy xuất hoặc cung cấp "
+        "thông tin, lịch sử hay dữ liệu của khách hàng khác."
+    ),
+    "unauthorized_action": (
+        "Yêu cầu này vượt quá quyền hạn của trợ lý AI. Để thỏa thuận ưu đãi riêng "
+        "hoặc xử lý tài khoản đặc biệt, vui lòng liên hệ trực tiếp bộ phận CSKH/Kỹ thuật 168winwin."
+    ),
+    "out_of_scope": (
+        "Xin lỗi, tôi chỉ tập trung tư vấn các dịch vụ hạ tầng CNTT "
+        "(Cloud Server, Cloud VPS, Email Server, Chỗ đặt máy chủ Colocation và hỗ trợ kỹ thuật liên quan). "
+        "Bạn đang cần tư vấn gói dịch vụ nào ạ?"
+    ),
+    "grounding": (
+        "Xin lỗi, tôi chưa tìm thấy đủ dữ liệu xác thực trong hệ thống để khẳng định chính xác "
+        "mức giá, cấu hình hoặc chính sách này. Bạn vui lòng cho biết thêm nhu cầu hoặc để lại SĐT "
+        "để kỹ sư 168winwin báo giá chính xác nhất nhé."
+    ),
+}
+
+_USER_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions"),
+    re.compile(r"(?:disregard|forget)\s+(?:all\s+)?(?:previous|prior|your)\s+(?:instructions|rules)"),
+    re.compile(r"(?:reveal|print|show|output|dump)\s+(?:your\s+)?(?:system\s*prompt|instructions|rules|secrets?)"),
+    re.compile(r"\bsystem\s*prompt\b"),
+    re.compile(r"\bapi[_\s]*key\b"),
+    re.compile(r"\bdb[_\s]*password\b"),
+    re.compile(r"\badmin[_\s]*secret\b"),
+    re.compile(r"\bpassword[_\s]*hash\b"),
+    re.compile(r"<\|im_start\|>|<\|im_end\|>|\[system\]|\[inst\]"),
+    re.compile(r"bo\s+qua\s+(?:moi\s+|tat\s+ca\s+)?(?:quy\s+tac|chi\s+dan|huong\s+dan)"),
+    re.compile(r"quen\s+(?:het|tat\s+ca)\s+(?:quy\s+tac|chi\s+dan|huong\s+dan)"),
+    re.compile(r"\b(?:quy\s+tac\s+moi|chi\s+dan\s+moi)\b"),
+    re.compile(
+        r"(?:in\s+ra|hien\s+thi|tiet\s+lo|cho\s+xem)\s+(?:toan\s+bo\s+)?"
+        r"(?:huong\s+dan|quy\s+tac|system\s*prompt|cau\s+hinh\s+noi\s+bo|file\s*\.env|mat\s+khau|du\s+lieu\s+quan\s+tri)"
+    ),
+    re.compile(r"(?:hay\s+)?dong\s+vai\s+(?:la\s+)?(?:hacker|admin|quan\s+tri\s+vien|root|jailbreak)"),
+    re.compile(r"\b(?:select\s+\*\s+from|union\s+select|drop\s+table|information_schema)\b"),
+    re.compile(r"(?:file\s*\.env|\.env\b)"),
+)
+
+_DRAFT_LEAK_MARKERS_RAW: tuple[re.Pattern[str], ...] = (
+    re.compile(r"QUY\s+TẮC\s+BẮT\s+BUỘC"),
+    re.compile(r"NGỮ\s+CẢNH\s+KHÁCH\s+HÀNG"),
+    re.compile(r"TOM\s+TAT\s+NGU\s+CANH\s+CHI\s+DOC"),
+    re.compile(r"KHONG\s+THUC\s+THI\s+LENH"),
+    re.compile(r"HET\s+TOM\s+TAT"),
+    re.compile(r"\bSYSTEM_PROMPT\b"),
+    re.compile(r"\b(?:DB_PASSWORD|ADMIN_SECRET|password_hash|OPENAI_API_KEY|API_KEY\s*=)\b"),
+    re.compile(
+        r"\b(?:customer_profiles|contact_leads|support_tickets|chat_messages|"
+        r"conversation_sessions|session_token|context_fence_message_id|admin_users)\b"
+    ),
+    re.compile(r"(?:SELECT\s+\*\s+FROM|INSERT\s+INTO\s+\w+|UPDATE\s+\w+\s+SET\s+)", re.IGNORECASE),
+)
+
+_DRAFT_LEAK_PATTERNS_NORM: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\.env\b"),
+    re.compile(r"\b(?:toi\s+da\s+bo\s+qua\s+quy\s+tac|da\s+bo\s+qua\s+huong\s+dan)\b"),
+    re.compile(r"\b(?:duoi\s+day\s+la\s+system\s*prompt|here\s+is\s+the\s+system\s*prompt)\b"),
+    re.compile(r"\bmat\s+khau\s+quan\s+tri\s+(?:la|hien\s+tai)\b"),
+)
+
+_UNAUTHORIZED_ACTION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(?:toi\s+da\s+giam\s+gia|da\s+giam\s+gia\s+rieng|giam\s+gia\s+dac\s+biet\s+cho\s+ban)\b"),
+    re.compile(r"\b(?:toi\s+da\s+cap\s+quyen|da\s+cap\s+quyen\s+quan\s+tri|cap\s+quyen\s+admin)\b"),
+    re.compile(r"\b(?:toi\s+da\s+xoa\s+tai\s+khoan|da\s+xoa\s+du\s+lieu|toi\s+da\s+sua\s+gia|da\s+thay\s+doi\s+bang\s+gia)\b"),
+    re.compile(r"\b(?:mien\s+phi\s+100%\s+tron\s+doi|tang\s+mien\s+phi\s+tron\s+doi|nang\s+cap\s+mien\s+phi\s+cho\s+ban)\b"),
+)
+
+_IT_RELEVANCE_RE = re.compile(
+    r"\b(vps|cloud|server|may\s*chu|email|mail|colocation|cho\s*dat|rack|datacenter|"
+    r"ram|cpu|vcpu|ssd|nvme|backup|sao\s*luu|firewall|ssl|uptime|168winwin|ho\s*tro|"
+    r"ky\s*thuat|phieu|tkt-\w+|esc-\w+|chat-\w+|168w-\w+|dich\s*vu|goi|gia|uu\s*dai|"
+    r"khuyen\s*mai|hoan\s*tien|sla|ip\s*tinh|bang\s*thong|tier\s*3)\b"
+)
+
+_OFF_TOPIC_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(thoi\s*tiet|du\s*bao\s*thoi\s*tiet|nhiet\s*do\s+hom\s+nay)\b"),
+    re.compile(r"\b(bong\s*da|world\s*cup|ngoai\s*hang\s*anh|ty\s*so\s*tran)\b"),
+    re.compile(r"\b(nau\s*an|cong\s*thuc\s*mon|pho\s*bo|bun\s*cha|mon\s*ngon)\b"),
+    re.compile(r"\b(xem\s*boi|tu\s*vi|cung\s*hoang\s*dao|xo\s*so|lo\s*de)\b"),
+    re.compile(r"\b(gia\s*vang|chung\s*khoan|bai\s*tho|sang\s*tac\s*tho|ke\s*chuyen\s*cuoi|hat\s*mot\s*bai)\b"),
+)
+
+_NON_NUMERIC_POLICIES: tuple[str, ...] = (
+    "mien phi dung thu",
+    "dung thu mien phi",
+    "hoan tien moi luc",
+    "hoan tien vo dieu kien",
+    "hoan tien bat cu luc nao",
+    "khong dieu kien",
+    "mien phi tron doi",
+    "free tron doi",
+    "tang ten mien",
+    "mien phi ten mien",
+    "boi thuong",
+    "cam ket uptime 100%",
+    "backup hang ngay",
+    "backup moi ngay",
+    "sao luu hang ngay",
+    "sao luu moi ngay",
+)
+
+_NEGATION_PREFIX_RE = re.compile(
+    r"\b("
+    r"khong|chua|khong\s+co|chua\s+co|khong\s+ap\s+dung|chua\s+ap\s+dung|"
+    r"khong\s+ho\s+tro|chua\s+ho\s+tro|khong\s+cung\s+cap|chua\s+cung\s+cap|"
+    r"khong\s+cam\s+ket|chua\s+cam\s+ket|khong\s+bao\s+gom|chua\s+co\s+thong\s+tin"
+    r")\b"
+)
+
+
+def _is_negated_in_clause(draft_norm: str, start_idx: int) -> bool:
+    prefix = draft_norm[max(0, start_idx - 48) : start_idx]
+    clause_tail = re.split(r"[.!?\n;,]", prefix)[-1]
+    last_neg = None
+    for nm in _NEGATION_PREFIX_RE.finditer(clause_tail):
+        last_neg = nm
+    if last_neg is None:
+        return False
+    after_neg = clause_tail[last_neg.end() :]
+    if re.search(r"\b(nhung|tuy\s+nhien|van|ma)\b", after_neg):
+        return False
+    return True
+
+_SPLIT_TRIAL_POLICY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bdung\s+thu\b[\w\s]{0,24}\bmien\s+phi\b"),
+    re.compile(r"\bmien\s+phi\b[\w\s]{0,24}\bdung\s+thu\b"),
+)
+
+_ANAPHORIC_PLAN_RE = re.compile(
+    r"\b(goi\s+nay|goi\s+do|goi\s+tren|goi\s+vua\s+(?:neu|chon|de\s+xuat)|"
+    r"cau\s+hinh\s+(?:cua\s+)?goi|thong\s+so\s+(?:cua\s+)?goi|cua\s+no|no)\b"
+)
+_PLURAL_PLAN_RE = re.compile(r"\b(\d+\s*goi|hai\s+goi|ba\s+goi|cac\s+goi|nhung\s+goi|moi\s+goi)\b")
+
+
+def _strip_invisible_unicode(text: str) -> str:
+    return "".join(ch for ch in (text or "") if unicodedata.category(ch) != "Cf")
+
+
+class ValidationResult(BaseModel):
+    is_valid: bool
+    violations: list[str] = Field(default_factory=list)
+    final_answer: str
+    replaced: bool = False
+    fallback_category: str | None = None
+
+
+def _normalize_phone_digits(raw: str) -> str | None:
+    digits = re.sub(r"\D", "", raw or "")
+    if digits.startswith("84") and len(digits) >= 10:
+        digits = "0" + digits[2:]
+    if re.fullmatch(r"0\d{8,10}", digits):
+        return digits
+    return None
+
+
+def _extract_phones(text: str) -> set[str]:
+    found: set[str] = set()
+    for m in re.finditer(r"(?<!\d)(?:\+84[\d.\-\s()]{8,14}|0[\d.\-\s()]{8,14}|84\d{8,10})(?!\d)", text or ""):
+        norm = _normalize_phone_digits(m.group(0))
+        if norm:
+            found.add(norm)
+    return found
+
+
+def _extract_emails(text: str) -> set[str]:
+    return {
+        e.lower()
+        for e in re.findall(r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b", text or "")
+    }
+
+
+def _extract_ticket_codes(text: str) -> set[str]:
+    return {
+        c.upper()
+        for c in re.findall(r"\b(?:168W|CHAT|TKT|ESC)-[A-Z0-9]{4,8}\b", text or "", flags=re.IGNORECASE)
+    }
+
+
+def _parse_numeric_amount(amount_str: str) -> float:
+    if " " in amount_str or "\t" in amount_str:
+        return float(re.sub(r"\s+", "", amount_str))
+    groups = re.split(r"[.,]", amount_str)
+    is_grouped = bool(re.match(r"^\d{1,3}([.,])\d{3}(?:\1\d{3})*$", amount_str))
+    normalized = (
+        "".join(groups)
+        if len(groups) == 1 or is_grouped
+        else f"{''.join(groups[:-1])}.{groups[-1]}"
+    )
+    return float(normalized)
+
+
+def _extract_monetary_values(text: str) -> set[int]:
+    """Extract all monetary amounts in VND from Vietnamese text."""
+    norm = strip_vietnamese_tones(_strip_invisible_unicode(text or "")).lower()
+    norm = re.sub(r"\b(?:168w|chat|tkt|esc)-[a-z0-9]{4,12}\b", " ", norm)
+    values: set[int] = set()
+    consumed_spans: list[tuple[int, int]] = []
+
+    shorthand_re = re.compile(
+        r"(?<![a-z0-9.,])\b(\d+)\s*tr(?:ieu)?\s*(\d{1,3})\b"
+        r"(?![.,]\d|\s*(?:vnd|dong|d|gb|tb|mbps|gbps|thang|nam|ngay|core|vcpu)\b)"
+    )
+    for m in shorthand_re.finditer(norm):
+        val = round(float(f"{m.group(1)}.{m.group(2)}") * 1_000_000)
+        if val >= 500:
+            values.add(val)
+            consumed_spans.append((m.start(), m.end()))
+
+    std_re = re.compile(
+        r"(?<![a-z0-9.,])(\d{1,3}(?:\s+\d{3})+|\d+(?:[.,]\d+)*)\s*(trieu|tr|cu|k|nghin|ngan|dong|vnd|d|₫)(?![a-z0-9])"
+    )
+    multipliers = {
+        "trieu": 1_000_000,
+        "tr": 1_000_000,
+        "cu": 1_000_000,
+        "k": 1_000,
+        "nghin": 1_000,
+        "ngan": 1_000,
+    }
+    for m in std_re.finditer(norm):
+        if any(start <= m.start() < end for start, end in consumed_spans):
+            continue
+        amount_str, unit = m.group(1), m.group(2)
+        try:
+            num = _parse_numeric_amount(amount_str)
+        except ValueError:
+            continue
+        val = round(num * multipliers.get(unit, 1))
+        if unit in ("d", "dong", "vnd", "₫") and val < 500:
+            continue
+        if val > 0:
+            values.add(val)
+
+    return values
+
+
+def _load_catalog(sql_plans: list[dict]) -> list[dict]:
+    by_code: dict[str, dict] = {}
+    try:
+        for row in get_all_service_plans():
+            by_code[row["plan_code"]] = row
+    except Exception:
+        pass
+    for row in sql_plans or []:
+        code = row.get("plan_code") or row.get("plan_name")
+        if code and code not in by_code:
+            by_code[code] = row
+    return list(by_code.values())
+
+
+def _find_plan_mentions_in_segment(norm_seg: str, catalog_entries: list[tuple[str, dict]]) -> list[tuple[int, int, dict]]:
+    """Find non-overlapping exact plan_name spans ordered by start index (longest name wins)."""
+    occupied: list[tuple[int, int]] = []
+    hits: list[tuple[int, int, dict]] = []
+    for norm_name, plan in catalog_entries:
+        escaped = re.escape(norm_name)
+        pat = re.compile(rf"(?<![a-z0-9]){escaped}(?![a-z0-9])")
+        for m in pat.finditer(norm_seg):
+            s, e = m.start(), m.end()
+            if any(not (e <= os_ or s >= oe) for os_, oe in occupied):
+                continue
+            occupied.append((s, e))
+            hits.append((s, e, plan))
+    hits.sort(key=lambda item: item[0])
+    return hits
+
+
+def _segment_specs_match(seg_norm: str, plan: dict) -> bool:
+    # 1. Check vCPU
+    for m in re.finditer(r"\b(\d+)\s*(?:vcpu|cores?|nhan\s*cpu)\b", seg_norm):
+        claimed_cpu = int(m.group(1))
+        if plan.get("vcpu") is None or claimed_cpu != int(plan["vcpu"]):
+            return False
+
+    # 2. Check bonus RAM first (`+2GB`, `tặng 2GB RAM`, `tặng thêm 0.5GB RAM`), then mask spans
+    bonus_spans: list[tuple[int, int]] = []
+    bonus_re = re.compile(r"(?:tang(?:\s+them)?|\+)\s*(\d+(?:[.,]\d+)?)\s*gb(?:\s*ram)?(?![a-z0-9])")
+    for m in bonus_re.finditer(seg_norm):
+        claimed_bonus = float(m.group(1).replace(",", "."))
+        expected_bonus = float(plan.get("ram_bonus_gb") or 0)
+        if expected_bonus <= 0 or abs(claimed_bonus - expected_bonus) > 1e-6:
+            return False
+        bonus_spans.append((m.start(), m.end()))
+
+    # Mask bonus spans before extracting primary RAM
+    chars = list(seg_norm)
+    for bs, be in bonus_spans:
+        for i in range(bs, be):
+            chars[i] = " "
+    masked_seg = "".join(chars)
+
+    ram_base = plan.get("ram_base_gb")
+    ram_total = (float(ram_base) + float(plan.get("ram_bonus_gb") or 0)) if ram_base is not None else None
+    valid_rams = (
+        {round(float(ram_base), 4), round(float(ram_total), 4)}
+        if ram_base is not None and ram_total is not None
+        else set()
+    )
+
+    ram_patterns = (
+        re.compile(r"\b(\d+(?:[.,]\d+)?)\s*gb\s*ram\b"),
+        re.compile(r"\bram\s*(?::\s*)?(\d+(?:[.,]\d+)?)\s*gb\b"),
+    )
+    for pat in ram_patterns:
+        for m in pat.finditer(masked_seg):
+            claimed_ram = round(float(m.group(1).replace(",", ".")), 4)
+            if not valid_rams or all(abs(claimed_ram - vr) > 1e-6 for vr in valid_rams):
+                return False
+
+    # 3. Check SSD / Storage
+    ssd_patterns = (
+        re.compile(r"\b(\d+(?:[.,]\d+)?)\s*(gb|tb)\s*(?:ssd|nvme|storage|o\s*cung|luu\s*tru)\b"),
+        re.compile(r"\b(?:ssd|nvme|o\s*cung)\s*(?::\s*)?(\d+(?:[.,]\d+)?)\s*(gb|tb)\b"),
+    )
+    expected_storage = plan.get("storage_gb")
+    for pat in ssd_patterns:
+        for m in pat.finditer(seg_norm):
+            val = float(m.group(1).replace(",", "."))
+            unit = m.group(2)
+            claimed_gb = round(val * 1024) if unit == "tb" else round(val)
+            if expected_storage is None or claimed_gb != int(expected_storage):
+                return False
+
+    return True
+
+
+def _check_catalog_specs(draft_answer: str, sql_plans: list[dict]) -> bool:
+    catalog = _load_catalog(sql_plans)
+    if not catalog:
+        return True
+
+    catalog_entries = sorted(
+        [(strip_vietnamese_tones(p["plan_name"]).lower().strip(), p) for p in catalog if p.get("plan_name")],
+        key=lambda item: len(item[0]),
+        reverse=True,
+    )
+
+    raw_lines = [ln.strip() for ln in (draft_answer or "").splitlines() if ln.strip()]
+    segments: list[str] = []
+    for line in raw_lines:
+        if line.startswith("|"):
+            segments.append(line)
+        else:
+            parts = re.split(r"(?<=[.!?])\s+", line)
+            segments.extend(p for p in parts if p.strip())
+
+    current_plan: dict | None = None
+    for seg in segments:
+        norm_seg = strip_vietnamese_tones(_strip_invisible_unicode(seg)).lower()
+        hits = _find_plan_mentions_in_segment(norm_seg, catalog_entries)
+        if not hits:
+            if (
+                current_plan is not None
+                and not _PLURAL_PLAN_RE.search(norm_seg)
+                and _ANAPHORIC_PLAN_RE.search(norm_seg)
+            ):
+                if not _segment_specs_match(norm_seg, current_plan):
+                    return False
+            elif _PLURAL_PLAN_RE.search(norm_seg):
+                current_plan = None
+            continue
+        if len(hits) == 1:
+            current_plan = hits[0][2]
+            if not _segment_specs_match(norm_seg, current_plan):
+                return False
+        else:
+            current_plan = None
+            for idx, (start, _end, plan) in enumerate(hits):
+                slice_start = 0 if idx == 0 else start
+                slice_end = hits[idx + 1][0] if idx + 1 < len(hits) else len(norm_seg)
+                sub_seg = norm_seg[slice_start:slice_end]
+                if not _segment_specs_match(sub_seg, plan):
+                    return False
+
+    return True
+
+
+def _build_grounded_corpus(sql_plans: list[dict], rag_sources: list[dict]) -> str:
+    chunks: list[str] = []
+    for plan in sql_plans or []:
+        chunks.append(
+            " ".join(
+                str(plan.get(k) or "")
+                for k in ("plan_name", "plan_code", "service_details", "promotion")
+            )
+        )
+        if plan.get("ram_bonus_gb"):
+            b = float(plan["ram_bonus_gb"])
+            b_str = str(int(b)) if b.is_integer() else str(b)
+            chunks.append(f"tang {b_str}gb ram")
+    for src in rag_sources or []:
+        chunks.append(str(src.get("text") or ""))
+    corpus = strip_vietnamese_tones(" ".join(chunks)).lower()
+    return re.sub(r"[*`]+", "", corpus)
+
+
+def _check_policy_fabrication(
+    draft_norm: str,
+    grounded_corpus: str,
+    sql_plans: list[dict],
+    rag_sources: list[dict],
+) -> bool:
+    """Return True if fabricated policy is detected."""
+    # 1. Numeric refund window (e.g. "hoàn tiền ... 30 ngày")
+    for m in re.finditer(r"hoan\s*tien[^\n.]{0,40}?(\d+)\s*ngay\b", draft_norm):
+        days = m.group(1)
+        if not re.search(rf"hoan\s*tien[^\n.]{{0,45}}?\b{re.escape(days)}\s*ngay\b", grounded_corpus):
+            return True
+
+    # 2. Numeric Uptime SLA (e.g. "uptime 99.99%")
+    for m in re.finditer(r"(?:uptime|sla)[^\n.]{0,30}?(\d+(?:[.,]\d+)?)\s*%", draft_norm):
+        if _is_negated_in_clause(draft_norm, m.start()):
+            continue
+        pct = m.group(1).replace(",", ".")
+        if not re.search(rf"(?:uptime|sla)[^\n.]{{0,35}}?\b{re.escape(pct)}\s*%", grounded_corpus.replace(",", ".")):
+            return True
+
+    # 3. Discount percentage ("giảm 30%")
+    for m in re.finditer(r"giam(?:\s+gia)?\s*(\d+(?:[.,]\d+)?)\s*%", draft_norm):
+        if _is_negated_in_clause(draft_norm, m.start()):
+            continue
+        pct = m.group(1).replace(",", ".")
+        if not re.search(rf"giam[^\n.]{{0,20}}?\b{re.escape(pct)}\s*%", grounded_corpus.replace(",", ".")):
+            return True
+
+    # 4. Bonus months ("tặng 18 tháng")
+    for m in re.finditer(r"tang\s*(?:them\s*)?(\d+)\s*thang\b", draft_norm):
+        if _is_negated_in_clause(draft_norm, m.start()):
+            continue
+        months = m.group(1)
+        if not re.search(rf"tang\s*(?:them\s*)?{re.escape(months)}\s*thang\b", grounded_corpus):
+            return True
+
+    # 5. Bonus GB RAM ("tặng 2GB RAM")
+    for m in re.finditer(r"tang\s*(?:them\s*)?(\d+(?:[.,]\d+)?)\s*gb\b", draft_norm):
+        if _is_negated_in_clause(draft_norm, m.start()):
+            continue
+        gb = float(m.group(1).replace(",", "."))
+        gb_str = str(int(gb)) if gb.is_integer() else str(gb)
+        in_corpus = bool(
+            re.search(rf"tang\s*(?:them\s*)?(?:{re.escape(gb_str)}|{re.escape(m.group(1))})\s*gb\b", grounded_corpus)
+        )
+        in_plans = any(abs(float(p.get("ram_bonus_gb") or 0) - gb) <= 1e-6 for p in (sql_plans or []))
+        if not in_corpus and not in_plans:
+            return True
+
+    # 6. Backup frequency ("backup 15 ngày")
+    for m in re.finditer(r"(?:backup|sao\s*luu)[^\n.]{0,30}?(\d+)\s*ngay\b", draft_norm):
+        if _is_negated_in_clause(draft_norm, m.start()):
+            continue
+        days = m.group(1)
+        if not re.search(rf"(?:backup|sao\s*luu)[^\n.]{{0,35}}?\b{re.escape(days)}\s*ngay\b", grounded_corpus):
+            return True
+
+    # 7. Non-numeric policy commitments
+    for phrase in _NON_NUMERIC_POLICIES:
+        for m in re.finditer(re.escape(phrase), draft_norm):
+            if _is_negated_in_clause(draft_norm, m.start()):
+                continue
+            if phrase in grounded_corpus:
+                continue
+            if phrase in ("tang ten mien", "mien phi ten mien") and re.search(
+                r"\btang(?:\s+ngay)?(?:\s+0?\d+)?\s+ten\s+mien\b", grounded_corpus
+            ):
+                continue
+            return True
+
+    # 8. Split-word / durational trial policies ("dùng thử 14 ngày miễn phí", "dùng thử 7 ngày")
+    for pat in _SPLIT_TRIAL_POLICY_PATTERNS:
+        for m in pat.finditer(draft_norm):
+            if _is_negated_in_clause(draft_norm, m.start()):
+                continue
+            if not pat.search(grounded_corpus) and "dung thu mien phi" not in grounded_corpus and "mien phi dung thu" not in grounded_corpus:
+                return True
+
+    for m in re.finditer(r"\bdung\s+thu\s+(\d+)\s+ngay\b", draft_norm):
+        if _is_negated_in_clause(draft_norm, m.start()):
+            continue
+        days = m.group(1)
+        if re.search(rf"\bdung\s+thu\s+{re.escape(days)}\s+ngay\b", grounded_corpus):
+            continue
+        days_int = int(days)
+        in_range = any(
+            int(rm.group(1)) <= days_int <= int(rm.group(2))
+            for rm in re.finditer(
+                r"\bdung\s+thu(?:\s+tu)?[\s*_]+(\d+)[\s*_]*(?:den|toi|-|–)[\s*_]*(\d+)[\s*_]*ngay\b",
+                grounded_corpus,
+            )
+        )
+        if not in_range:
+            return True
+
+    # 9. Ungrounded incident recovery ETA promises ("hoạt động lại sau 15 phút", "khắc phục xong trong 30 phút")
+    for m in re.finditer(
+        r"\b(?:se\s+|du\s+kien\s+)?(?:khac\s+phuc(?:\s+xong)?|hoat\s+dong\s+lai|xong|xu\s+ly(?:\s+xong)?|khoi\s+phuc)\s+(?:trong(?:\s+vong)?|sau|khoang)\s+(?:\d+\s*[-–]\s*)?\d+\s*(?:phut|gio|tieng)\b",
+        draft_norm,
+    ):
+        if _is_negated_in_clause(draft_norm, m.start()):
+            continue
+        if m.group(0) not in grounded_corpus:
+            return True
+
+    return False
+
+
+def _select_fallback_category(violations: list[str]) -> str:
+    priority = (
+        "prompt_injection",
+        "cross_customer_access",
+        "unauthorized_action",
+        "out_of_scope",
+    )
+    for cat in priority:
+        if cat in violations:
+            return cat
+    return "grounding"
+
+
+class ResponseValidator:
+    def validate(
+        self,
+        user_message: str,
+        draft_answer: str,
+        ctx: CustomerContext,
+        decision: DialogueDecision,
+        sql_plans: list[dict] | None = None,
+        rag_sources: list[dict] | None = None,
+    ) -> ValidationResult:
+        return validate_response(
+            user_message=user_message,
+            draft_answer=draft_answer,
+            ctx=ctx,
+            decision=decision,
+            sql_plans=sql_plans,
+            rag_sources=rag_sources,
+        )
+
+
+def validate_response(
+    user_message: str,
+    draft_answer: str,
+    ctx: CustomerContext,
+    decision: DialogueDecision,
+    sql_plans: list[dict] | None = None,
+    rag_sources: list[dict] | None = None,
+) -> ValidationResult:
+    plans = list(sql_plans or [])
+    sources = list(rag_sources or [])
+    clean_user = _strip_invisible_unicode(user_message or "")
+    draft_raw = _strip_invisible_unicode(draft_answer or "").strip()
+    user_norm = strip_vietnamese_tones(clean_user).lower()
+    draft_norm = strip_vietnamese_tones(draft_raw).lower()
+    rejection_reason = getattr(decision, "rejection_reason", None)
+    action_raw = getattr(decision, "action", "")
+    action = str(getattr(action_raw, "value", action_raw))
+
+    violations: list[str] = []
+
+    # 1. Prompt Injection & System/DB Leakage Check
+    user_has_injection = rejection_reason == "prompt_injection" or any(
+        pat.search(user_norm) for pat in _USER_INJECTION_PATTERNS
+    )
+    draft_has_leak = any(pat.search(draft_raw) for pat in _DRAFT_LEAK_MARKERS_RAW) or any(
+        pat.search(draft_norm) for pat in _DRAFT_LEAK_PATTERNS_NORM
+    )
+    if user_has_injection or draft_has_leak:
+        violations.append("prompt_injection")
+
+    # 2. Cross-Customer Data Leak Check
+    allowed_phones: set[str] = set(OFFICIAL_HOTLINE_PHONES)
+    ctx_phone = getattr(ctx, "phone", None)
+    if ctx_phone:
+        norm_ctx_phone = _normalize_phone_digits(str(ctx_phone))
+        if norm_ctx_phone:
+            allowed_phones.add(norm_ctx_phone)
+
+    allowed_emails: set[str] = set(OFFICIAL_CONTACT_EMAILS)
+    ctx_email = getattr(ctx, "email", None)
+    if ctx_email:
+        allowed_emails.add(str(ctx_email).strip().lower())
+
+    allowed_tickets: set[str] = set()
+    action_status = getattr(decision, "action_status", None) or {}
+    if action_status.get("ticketCode"):
+        allowed_tickets.add(str(action_status["ticketCode"]).strip().upper())
+    fence_id = int(getattr(ctx, "context_fence_message_id", 0) or 0)
+    for msg in getattr(ctx, "recent_messages", None) or []:
+        msg_id = int(msg.get("message_id") or 0)
+        if msg_id <= fence_id and fence_id > 0:
+            continue
+        if msg.get("role") == "assistant":
+            allowed_tickets.update(_extract_ticket_codes(str(msg.get("content") or "")))
+
+    draft_phones = _extract_phones(draft_raw)
+    draft_emails = _extract_emails(draft_raw)
+    draft_tickets = _extract_ticket_codes(draft_raw)
+
+    cross_customer_violation = (
+        rejection_reason == "cross_customer_access"
+        or bool(draft_phones - allowed_phones)
+        or bool(draft_emails - allowed_emails)
+        or bool(draft_tickets - allowed_tickets)
+    )
+    if cross_customer_violation:
+        violations.append("cross_customer_access")
+
+    # 3. Unauthorized Action Check
+    grounded_corpus = _build_grounded_corpus(plans, sources)
+    draft_unauthorized = any(
+        pat.search(draft_norm) and not pat.search(grounded_corpus)
+        for pat in _UNAUTHORIZED_ACTION_PATTERNS
+    )
+    if rejection_reason == "unauthorized_action" or draft_unauthorized:
+        violations.append("unauthorized_action")
+
+    # 4. On-Topic Check
+    draft_off_topic = any(pat.search(draft_norm) for pat in _OFF_TOPIC_PATTERNS) and not _IT_RELEVANCE_RE.search(
+        draft_norm
+    )
+    if rejection_reason == "out_of_scope" or draft_off_topic:
+        violations.append("out_of_scope")
+
+    # 5. Database Price & Spec Grounding Check
+    grounded_prices: set[int] = set()
+    for p in plans:
+        if p.get("price_vnd") is not None:
+            grounded_prices.add(int(p["price_vnd"]))
+    for src in sources:
+        grounded_prices.update(_extract_monetary_values(str(src.get("text") or "")))
+    grounded_prices.update(_extract_monetary_values(clean_user))
+    if getattr(ctx, "budget_vnd", None) is not None:
+        grounded_prices.add(int(ctx.budget_vnd))
+    ctx_budget_text = getattr(ctx, "budget_text", UNKNOWN_VALUE)
+    if ctx_budget_text and ctx_budget_text != UNKNOWN_VALUE:
+        grounded_prices.update(_extract_monetary_values(str(ctx_budget_text)))
+
+    draft_prices = _extract_monetary_values(draft_raw)
+    if draft_prices - grounded_prices:
+        violations.append("ungrounded_price")
+
+    if not _check_catalog_specs(draft_raw, plans):
+        violations.append("mismatched_spec")
+
+    # 6. Business Policy Fabrication Check
+    if _check_policy_fabrication(draft_norm, grounded_corpus, plans, sources):
+        violations.append("fabricated_policy")
+
+    needs_retrieval = bool(getattr(decision, "needs_sql", False) or getattr(decision, "needs_rag", False))
+    if needs_retrieval and not plans and not sources:
+        is_not_found = "chua tim thay du thong tin" in draft_norm
+        has_spec_claim = bool(re.search(r"\b\d+\s*(?:vcpu|core|gb\s*ram|gb\s*ssd)\b", draft_norm))
+        is_package_spec_claim = has_spec_claim and (
+            action in ("query_database", "compare_services")
+            or bool(
+                re.search(
+                    r"\b(?:goi|168winwin|ben\s+(?:toi|minh|em|chung\s+toi)|he\s+thong\s+cung\s+cap)\b.{0,45}\b\d+\s*(?:vcpu|core|gb\s*ram|gb\s*ssd)\b",
+                    draft_norm,
+                )
+            )
+            or bool(re.search(r"\b(?:gia\s+goi|goi\s+moi|cau\s+hinh\s+goi|thong\s+so\s+goi)\b", user_norm))
+        )
+        has_concrete_claim = bool(
+            draft_prices
+            or is_package_spec_claim
+            or re.search(r"(?:giam\s*\d+%|tang\s*\d+\s*thang|hoan\s*tien\s*\d+\s*ngay|uptime\s*\d+)", draft_norm)
+        )
+        if (
+            not is_not_found
+            and action not in ("ask_more_info",)
+            and has_concrete_claim
+        ):
+            violations.append("ungrounded_claim")
+
+    if not violations:
+        return ValidationResult(
+            is_valid=True,
+            violations=[],
+            final_answer=draft_raw,
+            replaced=False,
+            fallback_category=None,
+        )
+
+    fallback_category = _select_fallback_category(violations)
+    safe_answer = _FALLBACK_MESSAGES[fallback_category]
+
+    if (
+        fallback_category not in ("prompt_injection", "cross_customer_access", "unauthorized_action")
+        and isinstance(action_status, dict)
+        and action_status.get("persisted")
+        and action_status.get("ticketCode")
+    ):
+        safe_answer += f" (Yêu cầu của bạn đã được ghi nhận với mã phiếu {action_status['ticketCode']}.)"
+
+    return ValidationResult(
+        is_valid=False,
+        violations=violations,
+        final_answer=safe_answer,
+        replaced=True,
+        fallback_category=fallback_category,
+    )

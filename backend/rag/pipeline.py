@@ -1,7 +1,13 @@
 import time
-from rag.scope_guard import check_scope, OUT_OF_SCOPE_MESSAGE
-from rag.retriever import retrieve
-from rag.generator import generate_answer
+
+try:
+    from backend.rag.scope_guard import check_scope, OUT_OF_SCOPE_MESSAGE
+    from backend.rag.retriever import retrieve
+    from backend.rag.generator import generate_answer
+except ImportError:
+    from rag.scope_guard import check_scope, OUT_OF_SCOPE_MESSAGE
+    from rag.retriever import retrieve
+    from rag.generator import generate_answer
 
 
 NO_DATA_FALLBACK_MESSAGE = (
@@ -66,7 +72,7 @@ def answer_question(
     # 2. Retriever
     start = time.perf_counter()
     search_query = _build_contextual_search_query(question, history)
-    retrieval_result = retrieve(search_query, include_draft=include_draft)
+    retrieval_result = retrieve(search_query, include_draft=include_draft, top_k=top_k)
     timings["retrieval_ms"] = round((time.perf_counter() - start) * 1000, 2)
 
     if retrieval_result.get("status") != "success" or not retrieval_result.get("sources"):
@@ -99,4 +105,3 @@ def answer_question(
         "scope_reason": scope_result["reason"],
         "matched_keywords": scope_result["matched_keywords"],
     })
-

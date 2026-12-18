@@ -793,8 +793,10 @@
      -------------------------------------------------------------------------- */
   const chatToggleBtn = document.getElementById('chat-toggle-btn');
   const chatPanel = document.getElementById('chat-panel');
+  const chatResetBtn = document.getElementById('chat-reset-btn');
   const chatCloseBtn = document.getElementById('chat-close-btn');
   const chatMessages = document.getElementById('chat-messages');
+  const initialChatMarkup = chatMessages ? chatMessages.innerHTML : '';
   const chatForm = document.getElementById('chat-form');
   const chatInput = document.getElementById('chat-input');
   const chatSendBtn = document.getElementById('chat-send-btn');
@@ -836,7 +838,7 @@
   }
 
   function appendChatInline(parent, text) {
-    const parts = text.split(/(\*\*[^*]+\*\*|\x60[^\x60]+\x60)/g);
+    const parts = String(text || '').split(/(\*\*(?:(?!\*\*).)+\*\*|\x60[^\x60]+\x60)/g);
     for (const part of parts) {
       if (!part) continue;
       const bold = part.length > 4 && part.startsWith('**') && part.endsWith('**');
@@ -849,6 +851,33 @@
         parent.appendChild(document.createTextNode(part));
       }
     }
+  }
+
+  function dedupeChatSources(sources) {
+    if (!Array.isArray(sources)) return [];
+    const deduped = [];
+    const indexByKey = new Map();
+    for (const s of sources) {
+      if (!s || typeof s !== 'object') continue;
+      const rawName = String(s.file_name || '').replace(/\s+/g, ' ').trim();
+      if (!rawName) continue;
+      const canonicalDoc = rawName.toLowerCase().replace(/^service_plans\s*\(sql\)\s*[·•\-|:]\s*/, '');
+      const pageKey = s.source_page == null ? '' : String(s.source_page).trim().toLowerCase();
+      const key = `${canonicalDoc || rawName.toLowerCase()}#p${pageKey}`;
+      const normalized = { ...s, file_name: rawName };
+      if (!indexByKey.has(key)) {
+        indexByKey.set(key, deduped.length);
+        deduped.push(normalized);
+      } else {
+        const idx = indexByKey.get(key);
+        const existingIsSql = String(deduped[idx].file_name || '').toLowerCase().startsWith('service_plans (sql)');
+        const incomingIsSql = rawName.toLowerCase().startsWith('service_plans (sql)');
+        if (incomingIsSql && !existingIsSql) {
+          deduped[idx] = normalized;
+        }
+      }
+    }
+    return deduped;
   }
 
   function renderChatAnswer(bubble, text) {
@@ -937,13 +966,14 @@
     else bubble.textContent = text;
     wrap.appendChild(bubble);
 
-    if (meta && Array.isArray(meta.sources) && meta.sources.length > 0) {
+    const uniqueSources = meta ? dedupeChatSources(meta.sources) : [];
+    if (uniqueSources.length > 0) {
       const srcWrap = document.createElement('div');
       srcWrap.className = 'chat-msg__sources';
-      meta.sources.forEach((s) => {
+      uniqueSources.forEach((s) => {
         const tag = document.createElement('span');
         tag.className = 'chat-source-tag';
-        const pageLabel = s.source_page == null ? '' : ` (Tr.${s.source_page})`;
+        const pageLabel = s.source_page == null || String(s.source_page).trim() === '' ? '' : ` (Tr.${s.source_page})`;
         tag.textContent = `Nguồn: ${s.file_name}${pageLabel}`;
         srcWrap.appendChild(tag);
       });
@@ -962,6 +992,61 @@
     return wrap;
   }
 
+  function updateChatMessageMeta(wrap, meta) {
+    if (!wrap || !meta) return;
+    const existingSources = wrap.querySelector('.chat-msg__sources');
+    if (existingSources) existingSources.remove();
+    const timeEl = wrap.querySelector('.chat-msg__time');
+
+    const uniqueSources = dedupeChatSources(meta.sources);
+    if (uniqueSources.length > 0) {
+      const srcWrap = document.createElement('div');
+      srcWrap.className = 'chat-msg__sources';
+      uniqueSources.forEach((s) => {
+        const tag = document.createElement('span');
+        tag.className = 'chat-source-tag';
+        const pageLabel = s.source_page == null || String(s.source_page).trim() === '' ? '' : ` (Tr.${s.source_page})`;
+        tag.textContent = `Nguồn: ${s.file_name}${pageLabel}`;
+        srcWrap.appendChild(tag);
+      });
+      if (timeEl) wrap.insertBefore(srcWrap, timeEl);
+      else wrap.appendChild(srcWrap);
+    }
+
+    if (timeEl) {
+      const latencyNote = typeof meta.latencyMs === 'number' ? ` · ${meta.latencyMs}ms` : '';
+      const timestamp = meta.timestamp ? new Date(meta.timestamp) : new Date();
+      timeEl.textContent = timeFmt.format(Number.isNaN(timestamp.getTime()) ? new Date() : timestamp) + latencyNote;
+    }
+  }
+
+  let activeChatAbortController = null;
+
+  async function sendChatMessageFallback(message, typingNode, signal) {
+    const response = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message }),
+      signal
+    });
+    const result = await response.json();
+    if (typingNode) typingNode.remove();
+
+    if (response.ok && result.ok && result.reply) {
+      appendChatMessage('agent', result.reply, {
+        sources: result.sources || [],
+        latencyMs: result.latencyMs,
+        timestamp: result.timestamp,
+        intentType: result.intentType
+      });
+    } else {
+      appendChatMessage(
+        'agent',
+        result.message || 'Hệ thống đang bận trong giây lát. Bạn vui lòng để lại SĐT để kỹ sư liên hệ ngay nhé!'
+      );
+    }
+  }
+
   async function sendChatMessage(rawText) {
     const message = String(rawText || '').trim();
     if (!message || !chatSendBtn || chatSendBtn.disabled) return;
@@ -974,35 +1059,149 @@
     const typingNode = appendChatMessage('agent', 'Đang truy xuất CSDL & tài liệu RAG…');
     if (typingNode) typingNode.classList.add('chat-msg--typing');
 
-    try {
-      const response = await fetch('/api/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message })
-      });
-      const result = await response.json();
-      if (typingNode) typingNode.remove();
+    const abortController = new AbortController();
+    activeChatAbortController = abortController;
 
-      if (response.ok && result.ok && result.reply) {
-        appendChatMessage('agent', result.reply, {
-          sources: result.sources || [],
-          latencyMs: result.latencyMs,
-          timestamp: result.timestamp,
-          intentType: result.intentType
-        });
-      } else {
+    try {
+      const response = await fetch('/api/chat/stream', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream'
+        },
+        body: JSON.stringify({ message }),
+        signal: abortController.signal
+      });
+
+      const contentType = String(response.headers.get('content-type') || '').toLowerCase();
+      if (!response.ok || !response.body || !contentType.includes('text/event-stream')) {
+        if (response.status === 404 || response.status === 405) {
+          await sendChatMessageFallback(message, typingNode, abortController.signal);
+          return;
+        }
+        let errMsg = '';
+        try {
+          const errJson = await response.json();
+          errMsg = errJson.message || '';
+        } catch {
+          errMsg = '';
+        }
+        if (typingNode) typingNode.remove();
         appendChatMessage(
           'agent',
-          result.message || 'Hệ thống đang bận trong giây lát. Bạn vui lòng để lại SĐT để kỹ sư liên hệ ngay nhé!'
+          errMsg || 'Hệ thống đang bận trong giây lát. Bạn vui lòng để lại SĐT để kỹ sư liên hệ ngay nhé!'
+        );
+        return;
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      let streamedText = '';
+      let finalPayload = null;
+      let streamError = null;
+      const bubble = typingNode?.querySelector('.chat-msg__bubble') || null;
+
+      const handleEventBlock = (rawBlock) => {
+        const lines = rawBlock.split(/\r?\n/);
+        let eventName = 'message';
+        const dataLines = [];
+        for (const line of lines) {
+          if (line.startsWith('event:')) eventName = line.slice(6).trim();
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+        }
+        if (dataLines.length === 0) return;
+        let payload = null;
+        try {
+          payload = JSON.parse(dataLines.join('\n'));
+        } catch {
+          return;
+        }
+        if (eventName === 'token' && payload && typeof payload.delta === 'string') {
+          streamedText += payload.delta;
+          if (typingNode) typingNode.classList.remove('chat-msg--typing');
+          if (bubble) {
+            bubble.textContent = streamedText;
+            if (chatMessages) chatMessages.scrollTop = chatMessages.scrollHeight;
+          }
+        } else if (eventName === 'done' && payload) {
+          finalPayload = payload;
+        } else if (eventName === 'error' && payload) {
+          streamError = payload;
+        }
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (value) {
+          buffer += decoder.decode(value, { stream: !done });
+          const blocks = buffer.split(/\r?\n\r?\n/);
+          buffer = blocks.pop() || '';
+          for (const block of blocks) {
+            if (block.trim()) handleEventBlock(block);
+          }
+        }
+        if (done) {
+          buffer += decoder.decode();
+          if (buffer.trim()) handleEventBlock(buffer);
+          break;
+        }
+      }
+
+      if (streamError) {
+        if (typingNode) typingNode.remove();
+        appendChatMessage(
+          'agent',
+          streamError.message || 'Hệ thống đang bận trong giây lát. Bạn vui lòng để lại SĐT để kỹ sư liên hệ ngay nhé!'
+        );
+      } else if (finalPayload && finalPayload.ok && finalPayload.reply) {
+        if (typingNode && bubble) {
+          typingNode.classList.remove('chat-msg--typing');
+          bubble.innerHTML = '';
+          renderChatAnswer(bubble, finalPayload.reply);
+          updateChatMessageMeta(typingNode, {
+            sources: finalPayload.sources || [],
+            latencyMs: finalPayload.latencyMs,
+            timestamp: finalPayload.timestamp,
+            intentType: finalPayload.intentType
+          });
+          if (chatMessages) chatMessages.scrollTop = chatMessages.scrollHeight;
+        } else {
+          if (typingNode) typingNode.remove();
+          appendChatMessage('agent', finalPayload.reply, {
+            sources: finalPayload.sources || [],
+            latencyMs: finalPayload.latencyMs,
+            timestamp: finalPayload.timestamp,
+            intentType: finalPayload.intentType
+          });
+        }
+      } else if (streamedText) {
+        if (typingNode && bubble) {
+          typingNode.classList.remove('chat-msg--typing');
+          bubble.innerHTML = '';
+          renderChatAnswer(bubble, streamedText);
+        }
+      } else {
+        if (typingNode) typingNode.remove();
+        appendChatMessage(
+          'agent',
+          'Hệ thống đang bận trong giây lát. Bạn vui lòng để lại SĐT để kỹ sư liên hệ ngay nhé!'
         );
       }
-    } catch {
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        if (typingNode && typingNode.isConnected) typingNode.remove();
+        return;
+      }
       if (typingNode) typingNode.remove();
       appendChatMessage(
         'agent',
         'Kết nối tạm thời gián đoạn. Bạn có thể để lại yêu cầu tại mục Nhận tư vấn miễn phí hoặc thử gửi lại tin nhắn.'
       );
     } finally {
+      if (activeChatAbortController === abortController) {
+        activeChatAbortController = null;
+      }
       chatSendBtn.disabled = false;
       chatInput?.focus({ preventScroll: true });
     }
@@ -1011,6 +1210,37 @@
   chatToggleBtn?.addEventListener('click', () => {
     const isOpen = chatPanel && !chatPanel.hidden;
     setChatOpen(!isOpen, chatToggleBtn);
+  });
+
+  async function resetChatConversation() {
+    if (activeChatAbortController) {
+      activeChatAbortController.abort();
+      activeChatAbortController = null;
+    }
+    if (chatResetBtn) chatResetBtn.disabled = true;
+    try {
+      await fetch('/api/chat/reset', {
+        method: 'POST',
+        signal: AbortSignal.timeout(5000),
+      });
+    } catch {
+      // Ignore network hiccup and still clear local chat UI
+    } finally {
+      chatHistoryRequest = Promise.resolve();
+      if (chatMessages) {
+        chatMessages.innerHTML = initialChatMarkup;
+        chatMessages.scrollTop = 0;
+      }
+      if (chatInput) {
+        chatInput.value = '';
+        chatInput.focus();
+      }
+      if (chatResetBtn) chatResetBtn.disabled = false;
+    }
+  }
+
+  chatResetBtn?.addEventListener('click', () => {
+    resetChatConversation();
   });
 
   chatCloseBtn?.addEventListener('click', () => {

@@ -1,0 +1,9 @@
+{
+  "name": "168winwin-python-rag-chatbot",
+  "version": "2.0.0",
+  "description": "Python FastAPI + Ollama Local RAG Chatbot & CSKH Admin Dashboard cho 168winwin",
+  "scripts": {
+    "start": "\".venv\\Scripts\\python.exe\" -m uvicorn backend.main:app --host 127.0.0.1 --port 3001",
+    "dev": "\".venv\\Scripts\\python.exe\" -m uvicorn backend.main:app --host 127.0.0.1 --port 3001 --reload"
+  }
+}

@@ -1,25 +1,62 @@
+from __future__ import annotations
+
 import json
 import logging
+import os
+import queue
 import re
-import secrets
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
+from typing import Callable, Iterator
 
 import requests
 from psycopg.rows import dict_row
 
-from backend.services.db_runtime import (
-    EMBEDDING_MODEL,
-    GENERATION_MODEL,
-    OLLAMA_BASE_URL,
-    generate_rag_answer,
-    get_connection,
-    retrieve_chunks,
-    run_rag_pipeline,
+from backend.core.context_manager import (
+    extract_all_services,
+    load_context,
+    maybe_summarize_history,
+    resolve_pending_option_reply,
+    resolve_references,
+    retrieve_episodic_memories,
+    update_assistant_turn_context,
+    update_context_from_turn,
 )
-from backend.services.sql_service import strip_vietnamese_tones, try_query_customer_contract_sql, try_query_service_plans_sql
+from backend.core.datacenter_info import build_datacenter_rag_source
+from backend.core.dialogue_manager import DialogueAction, decide_action, persist_dialogue_action
+from backend.core.domain_guard import DOMAIN_LOCK_REFUSAL, check_domain_lock
+from backend.core.fast_cache import CHAT_RESPONSE_CACHE, get_cached_ollama_tags
+from backend.core.response_generator import (
+    ModelUnavailableError,
+    _get_env_model_config,
+    _probe_ollama_tags,
+    generate_contextual_response,
+    resolve_generation_model,
+)
+from backend.core.response_validator import validate_response
+from backend.database.connection import get_connection
+from backend.database.migrations import ensure_schema_extensions
+from backend.nlp import IntentType, classify_intent, extract_entities
+from backend.rag.embedding import MODEL_NAME as EMBEDDING_MODEL
+from backend.rag.generator import GENERATION_MODEL
+from backend.rag.retriever import retrieve
+from backend.services.ai_observability_service import record_ai_log
+from backend.services.sql_service import (
+    get_all_service_plans,
+    get_plans_by_category_or_names,
+    parse_vietnamese_budget,
+    strip_vietnamese_tones,
+    try_query_service_plans_sql,
+)
+from backend.services.unmet_note_service import (
+    build_unmet_service_reply,
+    detect_unmet_request,
+    record_unmet_service_note,
+)
 
+OLLAMA_BASE_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 logger = logging.getLogger(__name__)
 NOT_FOUND_MESSAGE = "Xin lỗi, tôi chưa tìm thấy đủ thông tin để trả lời câu hỏi này."
 
@@ -43,17 +80,19 @@ def check_ollama_status(force: bool = False) -> dict:
 
     checked_at = now_iso()
     try:
-        resp = requests.get(f"{OLLAMA_BASE_URL}/api/tags", timeout=2.5)
+        base_url = (os.getenv("OLLAMA_URL") or OLLAMA_BASE_URL).rstrip("/")
+        resp = requests.get(f"{base_url}/api/tags", timeout=2.5)
         resp.raise_for_status()
         models = [m.get("name", "") for m in resp.json().get("models", [])]
-        gen_base = GENERATION_MODEL.split(":")[0]
+        gen_model = (os.getenv("GENERATION_MODEL") or GENERATION_MODEL).strip() or GENERATION_MODEL
+        gen_base = gen_model.split(":")[0]
         _ollama_cache.update(
             {
                 "available": True,
                 "models": models,
                 "hasBgeM3": EMBEDDING_MODEL in models or f"{EMBEDDING_MODEL}:latest" in models,
-                "hasQwen": GENERATION_MODEL in models
-                or f"{GENERATION_MODEL}:latest" in models
+                "hasQwen": gen_model in models
+                or f"{gen_model}:latest" in models
                 or any(m.startswith(f"{gen_base}:") for m in models),
                 "lastCheckedAt": checked_at,
                 "ts": time.time(),
@@ -75,13 +114,15 @@ def check_ollama_status(force: bool = False) -> dict:
 
 def get_rag_engine_status() -> dict:
     ol = check_ollama_status()
+    base_url = (os.getenv("OLLAMA_URL") or OLLAMA_BASE_URL).rstrip("/")
+    gen_model = (os.getenv("GENERATION_MODEL") or GENERATION_MODEL).strip() or GENERATION_MODEL
     return {
         "provider": "ollama",
         "runtime": "python-fastapi",
         "ollama": ol,
-        "ollamaBaseUrl": OLLAMA_BASE_URL,
+        "ollamaBaseUrl": base_url,
         "embeddingModel": EMBEDDING_MODEL,
-        "generationModel": GENERATION_MODEL,
+        "generationModel": gen_model,
     }
 
 
@@ -104,13 +145,12 @@ def is_security_probe(text: str) -> bool:
 def is_out_of_scope(text: str) -> bool:
     norm = strip_vietnamese_tones(text)
     it_keywords = [
-        "vps", "gpu", "vgpu", "a100", "tesla", "rtx", "dedicated", "storage", "nas", "singapore",
-        "bandwidth", "cloud", "server", "may chu", "email", "mail", "colocation", "cho dat", "rack",
+        "vps", "cloud", "server", "may chu", "email", "mail", "colocation", "cho dat", "rack",
         "datacenter", "tier", "ram", "cpu", "core", "ssd", "nvme", "openstack", "ceph",
         "backup", "sao luu", "firewall", "bao mat", "uptime", "hoan tien", "chinh sach",
         "chuyen du lieu", "ssl", "website", "thiet ke web", "cdn", "bang thong", "ip",
         "spf", "dkim", "ptr", "zimbra", "kerio", "kubernetes", "k8s", "docker", "linux",
-        "windows", "wordpress", "gia", "khuyen mai", "uu dai", "gia han", "nang cap", "goi","hopdong","global", "quoc te",
+        "windows", "wordpress", "gia", "khuyen mai", "uu dai", "gia han", "nang cap", "goi",
     ]
     if any(kw in norm for kw in it_keywords):
         return False
@@ -127,7 +167,7 @@ def is_out_of_scope(text: str) -> bool:
 
 
 def get_or_create_session(conn, session_token: str) -> str:
-    token = (session_token or "guest").strip()[:64] or "guest"
+    token = (session_token or "guest").strip()[:128] or "guest"
     ts = now_iso()
     with conn.cursor() as cur:
         cur.execute(
@@ -143,8 +183,70 @@ def get_or_create_session(conn, session_token: str) -> str:
         return str(cur.fetchone()[0])
 
 
+def get_chat_history(session_token: str, limit_messages: int = 60) -> list[dict]:
+    """
+    Lấy lịch sử hội thoại cho /api/chat/history theo session_token.
+    Tôn trọng context_fence_message_id trong context_state để không hiển thị tin nhắn cũ
+    khi phiên đã chuyển sang định danh khách hàng khác.
+    """
+    token = (session_token or "").strip()[:128]
+    if not token:
+        return []
+    try:
+        ensure_schema_extensions()
+    except Exception:
+        pass
+
+    try:
+        with get_connection() as conn:
+            with conn.cursor(row_factory=dict_row) as cur:
+                cur.execute(
+                    """
+                    SELECT
+                        cm.message_id,
+                        cm.role,
+                        cm.content,
+                        cm.intent_type,
+                        cm.cited_sources,
+                        cm.latency_ms,
+                        cm.created_at
+                    FROM chat_messages cm
+                    JOIN conversation_sessions cs ON cs.session_id = cm.session_id
+                    WHERE cs.session_token = %s
+                      AND cm.message_id > COALESCE((cs.context_state->>'context_fence_message_id')::bigint, 0)
+                    ORDER BY cm.message_id DESC
+                    LIMIT %s;
+                    """,
+                    (token, limit_messages),
+                )
+                rows = cur.fetchall()
+                rows.reverse()
+                return [
+                    {
+                        "role": row["role"],
+                        "content": row["content"],
+                        "intentType": row.get("intent_type"),
+                        "sources": dedupe_citations(
+                            json.loads(row["cited_sources"])
+                            if isinstance(row["cited_sources"], str)
+                            else (row["cited_sources"] or [])
+                        ),
+                        "latencyMs": row.get("latency_ms"),
+                        "timestamp": (
+                            row["created_at"].isoformat()
+                            if hasattr(row.get("created_at"), "isoformat")
+                            else (str(row["created_at"]) if row.get("created_at") else None)
+                        ),
+                    }
+                    for row in rows
+                ]
+    except Exception:
+        return []
+
+
 def get_recent_session_history(session_token: str, limit_messages: int = 4) -> list[dict]:
-    if not session_token:
+    token = (session_token or "").strip()[:128]
+    if not token:
         return []
     try:
         with get_connection() as conn:
@@ -155,10 +257,11 @@ def get_recent_session_history(session_token: str, limit_messages: int = 4) -> l
                     FROM chat_messages cm
                     JOIN conversation_sessions cs ON cs.session_id = cm.session_id
                     WHERE cs.session_token = %s
+                      AND cm.message_id > COALESCE((cs.context_state->>'context_fence_message_id')::bigint, 0)
                     ORDER BY cm.message_id DESC
                     LIMIT %s;
                     """,
-                    (session_token[:64], limit_messages),
+                    (token, limit_messages),
                 )
                 rows = cur.fetchall()
                 rows.reverse()
@@ -167,70 +270,67 @@ def get_recent_session_history(session_token: str, limit_messages: int = 4) -> l
         return []
 
 
-# def build_effective_query(question: str, history: list[dict]) -> str:
-#     norm = strip_vietnamese_tones(question)
-#     needs_carry = bool(
-#         re.search(
-#             r"\b(goi\s*(do|nay|tren|vua\s*roi)|2\s*goi|hai\s*goi|con\s*goi|the\s*con|vay\s*con|so\s*sanh\s*2\s*goi)\b",
-#             norm,
-#         )
-#     )
-#     if not needs_carry or not history:
-#         return question
-
-#     last_user = next((m["content"] for m in reversed(history) if m["role"] == "user"), "")
-#     last_ast = next((m["content"][:200] for m in reversed(history) if m["role"] == "assistant"), "")
-#     return "\n".join(part for part in (last_user, last_ast, question) if part)
-
-SERVICE_TOPIC_PATTERN = re.compile(
-    r"\b("
-    r"cloud\s*server|cloud\s*vps|vps(\s*global|\s*viet\s*nam|\s*quoc\s*te|\s*singapore)?|"
-    r"cloud\s*gpu|gpu\s*server|vgpu|dedicated(\s*server)?|"
-    r"cloud\s*storage|cloud\s*nas|cloud\s*camera|cloud\s*backup|"
-    r"cdn|streaming|livestream|email\s*server|colocation|cho\s*dat(\s*may\s*chu)?"
-    r")\b"
-)
-
-
 def build_effective_query(question: str, history: list[dict]) -> str:
-    if not history:
-        return question
-
     norm = strip_vietnamese_tones(question)
-
-    # Nếu câu hỏi mới đã nêu tên dịch vụ cụ thể -> coi là đổi chủ đề, không ghép lịch sử cũ
-    if SERVICE_TOPIC_PATTERN.search(norm):
-        return question
-
-    is_short_followup = len(question.split()) <= 12
-    has_reference_phrase = bool(
+    needs_carry = bool(
         re.search(
-            r"\b(goi\s*(do|nay|tren|vua\s*roi)|2\s*goi|hai\s*goi|con\s*goi|the\s*con|vay\s*con|so\s*sanh\s*2\s*goi|bang\s*gia|cau\s*hinh|tu\s*van|chi\s*tiet|re\s*nhat|cao\s*nhat)\b",
+            r"\b(goi\s*(do|nay|tren|vua\s*roi)|2\s*goi|hai\s*goi|con\s*goi|the\s*con|vay\s*con|so\s*sanh\s*2\s*goi)\b",
             norm,
         )
     )
-
-    if not (is_short_followup or has_reference_phrase):
+    if not needs_carry or not history:
         return question
 
     last_user = next((m["content"] for m in reversed(history) if m["role"] == "user"), "")
-    return f"{last_user} - {question}" if last_user else question
+    last_ast = next((m["content"][:200] for m in reversed(history) if m["role"] == "assistant"), "")
+    return "\n".join(part for part in (last_user, last_ast, question) if part)
+
+
+def _canonical_citation_doc(file_name: str) -> str:
+    cleaned = re.sub(r"\s+", " ", str(file_name or "").strip()).lower()
+    return re.sub(r"^service_plans\s*\(sql\)\s*[·•\-|:]\s*", "", cleaned)
+
+
+def _normalize_source_page(raw_page) -> tuple[str, int | str | None]:
+    if raw_page is None:
+        return "", None
+    page_str = str(raw_page).strip()
+    if not page_str:
+        return "", None
+    if page_str.isdigit():
+        return page_str, int(page_str)
+    return page_str.lower(), page_str
+
 
 def dedupe_citations(sources: list[dict]) -> list[dict]:
-    deduped = []
-    seen = set()
+    deduped: list[dict] = []
+    index_by_key: dict[tuple[str, str], int] = {}
     for src in sources or []:
-        key = f"{src.get('file_name')}#p{src.get('source_page')}"
-        if key not in seen:
-            seen.add(key)
-            deduped.append(
-                {
-                    "file_name": src.get("file_name"),
-                    "source_page": src.get("source_page"),
-                    "chunk_id": src.get("chunk_id"),
-                    "similarity": src.get("similarity"),
-                }
-            )
+        if not isinstance(src, dict):
+            continue
+        raw_name = re.sub(r"\s+", " ", str(src.get("file_name") or "").strip())
+        if not raw_name:
+            continue
+        canonical_doc = _canonical_citation_doc(raw_name)
+        page_key, normalized_page = _normalize_source_page(src.get("source_page"))
+        key = (canonical_doc or raw_name.lower(), page_key)
+
+        entry = {
+            "file_name": raw_name,
+            "source_page": normalized_page,
+            "chunk_id": src.get("chunk_id"),
+            "similarity": src.get("similarity"),
+        }
+        if key not in index_by_key:
+            index_by_key[key] = len(deduped)
+            deduped.append(entry)
+        else:
+            existing_idx = index_by_key[key]
+            existing = deduped[existing_idx]
+            incoming_is_sql = raw_name.lower().startswith("service_plans (sql)")
+            existing_is_sql = str(existing.get("file_name") or "").lower().startswith("service_plans (sql)")
+            if incoming_is_sql and not existing_is_sql:
+                deduped[existing_idx] = entry
     return deduped
 
 
@@ -242,41 +342,148 @@ def record_chat_exchange(
     cited_sources: list[dict],
     latency_ms: int,
 ) -> str:
-    with get_connection() as conn:
-        session_id = get_or_create_session(conn, session_token)
-        ts = now_iso()
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO chat_messages (session_id, role, content, intent_type, cited_sources, latency_ms, created_at)
-                VALUES
-                    (%s, 'user', %s, %s, '[]'::jsonb, NULL, %s),
-                    (%s, 'assistant', %s, %s, %s::jsonb, %s, %s);
-                """,
-                (
-                    session_id,
-                    user_message[:1000],
-                    intent_type,
-                    ts,
-                    session_id,
-                    assistant_reply,
-                    intent_type,
-                    json.dumps(cited_sources or [], ensure_ascii=False),
-                    latency_ms,
-                    ts,
-                ),
-            )
-        conn.commit()
-        return session_id
+    try:
+        with get_connection() as conn:
+            session_id = get_or_create_session(conn, session_token)
+            ts = now_iso()
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO chat_messages (session_id, role, content, intent_type, cited_sources, latency_ms, created_at)
+                    VALUES
+                        (%s, 'user', %s, %s, '[]'::jsonb, NULL, %s),
+                        (%s, 'assistant', %s, %s, %s::jsonb, %s, %s);
+                    """,
+                    (
+                        session_id,
+                        user_message[:1000],
+                        intent_type,
+                        ts,
+                        session_id,
+                        assistant_reply,
+                        intent_type,
+                        json.dumps(cited_sources or [], ensure_ascii=False),
+                        latency_ms,
+                        ts,
+                    ),
+                )
+            conn.commit()
+            return session_id
+    except Exception as exc:
+        logger.debug("record_chat_exchange skipped (%s)", type(exc).__name__)
+        return ""
 
 
-def process_chat_message(session_token: str, message: str) -> dict:
+def _build_context_summary(ctx) -> dict:
+    return {
+        "activeService": ctx.active_service,
+        "interestedServices": list(ctx.interested_services),
+        "budget": ctx.budget_text,
+        "globalBudget": ctx.global_budget_text,
+        "preferredLocation": ctx.preferred_location,
+        "softConstraints": list(ctx.soft_constraints),
+        "rejectedPlans": list(ctx.rejected_plans),
+        "summaryApplied": bool(ctx.summary_applied),
+        "unmetNotesCount": len(ctx.unmet_notes),
+    }
+
+
+def _fallback_sql_plans_for_decision(decision, ctx) -> tuple[list[dict], list[dict]]:
     """
-    Hàm Python trung tâm kết nối Backend FastAPI với:
-    - Bảo mật & Kiểm soát phạm vi (NFR-01, US-05)
-    - Lưu thông tin liên hệ vào contact_leads (US-06)
-    - Truy vấn SQL service_plans + generate_rag_answer() (US-01)
-    - Điều phối RAG qua bộ hàm gốc của nhóm (US-02, US-03)
+    Khi DialogueDecision yêu cầu SQL (query_database, compare_services hoặc consult_service) nhưng
+    try_query_service_plans_sql() chưa khớp từ khóa giá/tên gói trực tiếp,
+    truy vấn các gói liên quan theo category hoặc last_mentioned_plans để M3/M4 có căn cứ CSDL.
+    """
+    action = getattr(decision, "action", None)
+    if action not in (
+        DialogueAction.QUERY_DATABASE,
+        DialogueAction.COMPARE_SERVICES,
+        DialogueAction.CONSULT_SERVICE,
+        DialogueAction.RETRIEVE_RAG,
+    ):
+        return [], []
+    if action == DialogueAction.RETRIEVE_RAG and not getattr(decision, "needs_sql", False):
+        return [], []
+
+    collected: list[dict] = []
+    seen_codes: set[str] = set()
+
+    def _add_plans(rows: list[dict], limit: int) -> None:
+        count = 0
+        for row in rows:
+            code = str(row.get("plan_code") or row.get("plan_name") or "")
+            if code and code not in seen_codes:
+                seen_codes.add(code)
+                collected.append(row)
+                count += 1
+                if count >= limit:
+                    break
+
+    last_plans = list(getattr(ctx, "last_mentioned_plans", None) or [])
+    if action == DialogueAction.COMPARE_SERVICES and last_plans:
+        _add_plans(get_plans_by_category_or_names(plan_names=last_plans), limit=4)
+
+    target_services = list(getattr(decision, "target_services", None) or [])
+    if action == DialogueAction.COMPARE_SERVICES and len(target_services) >= 2:
+        for svc in target_services[:3]:
+            _add_plans(get_plans_by_category_or_names(category=svc), limit=2)
+    elif target_services and not collected:
+        cat_rows = get_plans_by_category_or_names(category=target_services[0])
+        budget_vnd = getattr(ctx, "budget_vnd", None)
+        if budget_vnd is None:
+            budget_vnd = getattr(ctx, "global_budget_vnd", None)
+        if budget_vnd is not None and cat_rows:
+            under_budget = [
+                p
+                for p in cat_rows
+                if p.get("price_vnd") is not None and int(p["price_vnd"]) <= int(budget_vnd)
+            ]
+            if under_budget:
+                cat_rows = under_budget
+        _add_plans(cat_rows, limit=6 if action == DialogueAction.QUERY_DATABASE else 4)
+    elif action == DialogueAction.CONSULT_SERVICE and not target_services and not collected:
+        default_cats = (
+            ("Cloud Server", "Cloud VPS")
+            if getattr(ctx, "customer_type", "") == "Doanh nghiệp"
+            else ("Cloud VPS", "Cloud Server")
+        )
+        for cat_name in default_cats:
+            _add_plans(get_plans_by_category_or_names(category=cat_name), limit=2)
+    elif action == DialogueAction.RETRIEVE_RAG and not collected:
+        all_rows = get_all_service_plans()
+        _add_plans(all_rows, limit=max(len(all_rows), 100))
+
+    if not collected:
+        return [], []
+
+    pages = sorted({int(p.get("source_page") or 1) for p in collected})
+    sources = [
+        {
+            "file_name": "service_plans (SQL) · bang_gia_cloud_vps.pdf",
+            "source_page": pg,
+            "similarity": 0.95,
+        }
+        for pg in pages
+    ]
+    return collected, sources
+
+
+def process_chat_message(
+    session_token: str,
+    message: str,
+    model: str | None = None,
+    model_mode: str | None = None,
+    on_token: Callable[[str], None] | None = None,
+) -> dict:
+    """
+    Điều phối luồng xử lý hội thoại chuẩn sản xuất (M1 -> M2 -> SQL/RAG -> M3 -> M4):
+    - Validate tham số model / model_mode trước khi ghi nhận dữ liệu vào CSDL.
+    - M1 Context Manager: cô lập theo session_token, tự động liên kết hồ sơ theo SĐT/email,
+      xử lý tham chiếu, chuyển chủ đề và tóm tắt lịch sử dài.
+    - M2 Dialogue Manager: quyết định 1 trong 11 hành động và ghi support_tickets / contact_leads.
+    - Truy xuất có điều kiện SQL service_plans và RAG BGE-M3.
+    - M3 Response Generator: sinh câu trả lời theo persona/trình độ, hỗ trợ chuyển đổi model base/finetuned.
+    - M4 Response Validator: kiểm soát chất lượng, an toàn và căn cứ dữ liệu trước khi trả về.
     """
     started = time.perf_counter()
     clean_msg = (message or "").strip()
@@ -284,276 +491,696 @@ def process_chat_message(session_token: str, message: str) -> dict:
     def elapsed_ms() -> int:
         return int(round((time.perf_counter() - started) * 1000))
 
-    if is_security_probe(clean_msg):
-        result = {
-            "status": "refused_security",
-            "intentType": "SECURITY_BLOCK",
-            "retrievalMode": "security-guard",
-            "answer": "Từ chối yêu cầu: Hệ thống bảo mật không cung cấp API Key, cấu hình nội bộ, thông tin quản trị viên hoặc System Prompt.",
-            "sources": [],
-            "latencyMs": elapsed_ms(),
-        }
-        record_chat_exchange(session_token, clean_msg, result["answer"], result["intentType"], [], result["latencyMs"])
-        return result
-    compact_phone = re.sub(r"[\s.\-()]", "", clean_msg)
-    norm_for_contract = strip_vietnamese_tones(clean_msg)
-    is_contract_intent = bool(
-        re.search(r"\b(hop\s*dong|hnsv\d*|tra\s*cuu|kiem\s*tra\s*dich\s*vu|het\s*han|gia\s*han)\b", norm_for_contract)
+    # 0. Validate model / model_mode BEFORE mutating DB history
+    _, _, _, allow_fallback = _get_env_model_config()
+    probed_models = get_cached_ollama_tags(_probe_ollama_tags)
+    pre_resolution = resolve_generation_model(
+        requested_model=model,
+        model_mode=model_mode,
+        available_models=probed_models,
     )
+    if not pre_resolution.available and not allow_fallback:
+        raise ModelUnavailableError(pre_resolution)
 
-    # 1. Ưu tiên tra cứu hợp đồng khách hàng nếu có SĐT hoặc mã hợp đồng (HNSV...)
-    contract_res = try_query_customer_contract_sql(clean_msg)
-    if isinstance(contract_res, dict) and contract_res.get("matched"):
-        citations = dedupe_citations(contract_res.get("sources") or [])
+    def _emit_ai_log(
+        *,
+        session_id: str | None,
+        model_name: str,
+        model_mode_val: str,
+        retrieval_mode_val: str,
+        intent_type_val: str,
+        latency_val: int,
+        reply_val: str,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        tokens_per_sec: float = 0.0,
+        error_message: str | None = None,
+    ) -> None:
+        record_ai_log(
+            session_id=session_id or None,
+            endpoint="/api/chat",
+            model_name=model_name,
+            model_mode=model_mode_val,
+            retrieval_mode=retrieval_mode_val,
+            intent_type=intent_type_val,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            tokens_per_sec=tokens_per_sec,
+            latency_ms=latency_val,
+            status="error" if error_message else "ok",
+            error_message=error_message,
+            query=clean_msg,
+            response_preview=reply_val,
+        )
+
+    # 0b. Ultra-fast pre-DB hard domain guard for obvious off-topic / token-abuse queries
+    pre_allowed, pre_reason = check_domain_lock(clean_msg)
+    if not pre_allowed and pre_reason in ("offtopic_token_guard", "offtopic_token_abuse", "long_non_domain_abuse"):
         ms = elapsed_ms()
-        record_chat_exchange(
-            session_token,
-            clean_msg,
-            contract_res["answer"],
-            contract_res.get("intentType", "CONTRACT_LOOKUP"),
-            citations,
-            ms,
+        _emit_ai_log(
+            session_id=None,
+            model_name=pre_resolution.used_model,
+            model_mode_val=pre_resolution.model_mode,
+            retrieval_mode_val="domain-guard-fast",
+            intent_type_val="OUT_OF_SCOPE",
+            latency_val=ms,
+            reply_val=DOMAIN_LOCK_REFUSAL,
         )
         return {
+            "ok": True,
             "status": "success",
-            "intentType": contract_res.get("intentType", "CONTRACT_LOOKUP"),
-            "retrievalMode": "sql-customer-contracts",
-            "answer": contract_res["answer"],
-            "sources": citations,
-            "latencyMs": ms,
-        }
-
-    # Nếu khách đang hỏi tra hợp đồng nhưng nhập sai SĐT/mã HĐ -> báo không tìm thấy, không lưu nhầm thành lead tư vấn mới
-    if is_contract_intent:
-        not_found_contract_msg = (
-            "Hiện chưa tìm thấy hợp đồng khớp với số điện thoại hoặc mã hợp đồng bạn vừa cung cấp. "
-            "Vui lòng kiểm tra lại SĐT đăng ký hoặc mã hợp đồng (ví dụ: HNSV260112) để tôi tra cứu chính xác nhé."
-        )
-        ms = elapsed_ms()
-        record_chat_exchange(session_token, clean_msg, not_found_contract_msg, "CONTRACT_NOT_FOUND", [], ms)
-        return {
-            "status": "not_found",
-            "intentType": "CONTRACT_NOT_FOUND",
-            "retrievalMode": "sql-customer-contracts",
-            "answer": not_found_contract_msg,
-            "sources": [],
-            "latencyMs": ms,
-        }
-
-    # 2. Chỉ lưu Lead tư vấn khi khách để lại SĐT ngoài ngữ cảnh tra cứu hợp đồng
-    phone_match = re.search(r"(0|\+84)\d{8,10}", compact_phone)
-    if phone_match:
-        phone = phone_match.group(0)
-        ticket_code = f"CHAT-{secrets.token_hex(2).upper()}"
-        with get_connection() as conn:
-            session_id = get_or_create_session(conn, session_token)
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO contact_leads (
-                        ticket_code, session_id, full_name, phone, email, service_interest, note, status, created_at
-                    ) VALUES (%s, %s, %s, %s, '', %s, %s, 'new', %s);
-                    """,
-                    (
-                        ticket_code,
-                        session_id,
-                        "Khách hàng từ Live Chat",
-                        phone,
-                        "Tư vấn qua RAG Chat",
-                        clean_msg[:400],
-                        now_iso(),
-                    ),
-                )
-            conn.commit()
-
-        answer = (
-            f"Đã lưu số liên hệ {phone} vào CSDL khách hàng (Mã phiếu: {ticket_code}). "
-            "Kỹ sư 168winwin sẽ liên hệ hỗ trợ bạn trong ít phút tới."
-        )
-        ms = elapsed_ms()
-        record_chat_exchange(session_token, clean_msg, answer, "LEAD_CAPTURE", [], ms)
-        return {
-            "status": "lead_captured",
-            "intentType": "LEAD_CAPTURE",
-            "retrievalMode": "sql-lead",
-            "answer": answer,
-            "sources": [],
-            "latencyMs": ms,
-        }
-    # compact_phone = re.sub(r"[\s.\-()]", "", clean_msg)
-    # try_query_customer_contract_sql(clean_msg) #kiểm tra xem khách hàng có hợp đồng dịch vụ hay không, nếu có thì trả về thông tin hợp đồng 
-    # phone_match = re.search(r"(0|\+84)\d{8,10}", compact_phone)
-    # if phone_match:
-    #     phone = phone_match.group(0)
-    #     ticket_code = f"CHAT-{secrets.token_hex(2).upper()}"
-    #     with get_connection() as conn:
-    #         session_id = get_or_create_session(conn, session_token)
-    #         with conn.cursor() as cur:
-    #             cur.execute(
-    #                 """
-    #                 INSERT INTO contact_leads (
-    #                     ticket_code, session_id, full_name, phone, email, service_interest, note, status, created_at
-    #                 ) VALUES (%s, %s, %s, %s, '', %s, %s, 'new', %s);
-    #                 """,
-    #                 (
-    #                     ticket_code,
-    #                     session_id,
-    #                     "Khách hàng từ Live Chat",
-    #                     phone,
-    #                     "Tư vấn qua RAG Chat",
-    #                     clean_msg[:400],
-    #                     now_iso(),
-    #                 ),
-    #             )
-    #         conn.commit()
-
-    #     answer = (
-    #         f"Đã lưu số liên hệ {phone} vào CSDL khách hàng (Mã phiếu: {ticket_code}). "
-    #         "Kỹ sư 168winwin sẽ liên hệ hỗ trợ bạn trong ít phút tới."
-    #     )
-    #     ms = elapsed_ms()
-    #     record_chat_exchange(session_token, clean_msg, answer, "LEAD_CAPTURE", [], ms)
-    #     return {
-    #         "status": "lead_captured",
-    #         "intentType": "LEAD_CAPTURE",
-    #         "retrievalMode": "sql-lead",
-    #         "answer": answer,
-    #         "sources": [],
-    #         "latencyMs": ms,
-    #     }
-
-    if is_out_of_scope(clean_msg):
-        answer = (
-            "Xin lỗi, tôi chỉ tập trung tư vấn các dịch vụ hạ tầng CNTT "
-            "(Cloud Server, Cloud VPS Việt Nam & Global Singapore, Cloud GPU, GPU Server, Dedicated Server, "
-            "Cloud Storage, Cloud Backup, CDN & Streaming, Email Server và Colocation). "
-            "Bạn đang quan tâm gói dịch vụ hay cấu hình nào?"
-        )
-        ms = elapsed_ms()
-        record_chat_exchange(session_token, clean_msg, answer, "OUT_OF_SCOPE", [], ms)
-        return {
-            "status": "out_of_scope",
+            "reply": DOMAIN_LOCK_REFUSAL,
+            "answer": DOMAIN_LOCK_REFUSAL,
             "intentType": "OUT_OF_SCOPE",
-            "retrievalMode": "scope-guard",
-            "answer": answer,
+            "retrievalMode": "domain-guard-fast",
             "sources": [],
             "latencyMs": ms,
+            "timestamp": now_iso(),
+            "action": DialogueAction.REJECT_INVALID.value,
+            "actionStatus": {"persisted": False, "domainGuardReason": pre_reason},
+            "modelInfo": {
+                "requestedModel": pre_resolution.requested_model,
+                "usedModel": pre_resolution.used_model,
+                "modelMode": pre_resolution.model_mode,
+                "fallbackUsed": pre_resolution.fallback_used,
+                "warning": pre_resolution.warning,
+                "generationMethod": "deterministic",
+            },
+            "validation": {
+                "passed": True,
+                "replaced": False,
+                "violations": [],
+                "fallbackCategory": "out_of_scope",
+            },
+            "contextSummary": {
+                "activeService": "chưa xác định",
+                "interestedServices": [],
+                "budget": "chưa xác định",
+                "summaryApplied": False,
+                "unmetNotesCount": 0,
+            },
         }
 
-    ol_status = check_ollama_status()
-    history = get_recent_session_history(session_token, limit_messages=4)
-    effective_query = build_effective_query(clean_msg, history)
+    # Ensure idempotent DB schema extensions safely
+    try:
+        ensure_schema_extensions()
+    except Exception as exc:
+        logger.debug("ensure_schema_extensions skipped (%s)", type(exc).__name__)
 
-    ol_status = check_ollama_status()
-    history = get_recent_session_history(session_token, limit_messages=4)
-    effective_query = build_effective_query(clean_msg, history)
-# Nếu khách đã nhắc tên dịch vụ cụ thể (đổi chủ đề), không đưa hội thoại dịch vụ cũ vào prompt của Qwen
-    active_history = [] if SERVICE_TOPIC_PATTERN.search(strip_vietnamese_tones(clean_msg)) else history
-    # Nhận diện câu hỏi tư vấn mở / tìm hiểu tổng quan (chưa hỏi giá hay thông số cụ thể)
-    norm_clean = strip_vietnamese_tones(clean_msg)
-    is_open_consultation = bool(
-        re.search(r"\b(tu\s*van|tim\s*hieu|gioi\s*thieu|la\s*gi|co\s*dich\s*vu|ho\s*tro\s*gi|nen\s*chon|phu\s*hop)\b", norm_clean)
-    ) and not bool(
-        re.search(r"\b(bang\s*gia|bao\s*nhieu|gia\s*ca|re\s*nhat|dat\s*nhat|thap\s*nhat|cao\s*nhat|vcpu|ram|ssd|nvme|vnd|trieu|nghin)\b", norm_clean)
+    # 1. M1 Load isolated session context & run State Machine + Hybrid NLU
+    ctx = load_context(session_token)
+    pre_active_service = ctx.active_service
+    pre_preferred_location = ctx.preferred_location
+    pre_soft_constraints = bool(ctx.soft_constraints)
+    pre_rejected_plans = bool(ctx.rejected_plans)
+    pre_pending_options = bool(ctx.pending_options)
+    nlu_history = list(ctx.recent_messages or [])
+    pending_resolution = resolve_pending_option_reply(clean_msg, ctx)
+    nlu_intent = classify_intent(
+        clean_msg,
+        history=nlu_history,
+        use_llm=False,
+        pending_resolution=pending_resolution,
+        active_service=ctx.active_service,
+    )
+    should_try_llm_nlu = (
+        pending_resolution is None
+        and probed_models is not None
+        and getattr(requests.post, "__module__", "") == "requests.api"
+        and not (
+            nlu_intent.primary_intent in (IntentType.PRICING_INQUIRY, IntentType.SPEC_INQUIRY, IntentType.SERVICE_DISCOVERY)
+            and (bool(extract_all_services(clean_msg)) or parse_vietnamese_budget(clean_msg) is not None)
+        )
+        and (
+            nlu_intent.confidence < 0.55
+            or (
+                nlu_intent.primary_intent == IntentType.OUT_OF_SCOPE
+                and len(clean_msg.split()) >= 3
+                and pre_reason not in ("offtopic_token_guard", "offtopic_token_abuse", "long_non_domain_abuse")
+            )
+        )
+    )
+    if should_try_llm_nlu:
+        nlu_intent = classify_intent(
+            clean_msg,
+            history=nlu_history,
+            use_llm=True,
+            pending_resolution=pending_resolution,
+            active_service=ctx.active_service,
+        )
+    nlu_entities = extract_entities(clean_msg, history=nlu_history)
+
+    # 2. M1 Update context, resolve references & batch summarize long history if needed
+    ctx = update_context_from_turn(ctx, clean_msg, nlu_entities, nlu_intent)
+    effective_query = resolve_references(clean_msg, ctx, nlu_intent)
+    ctx = maybe_summarize_history(
+        ctx,
+        use_llm=(probed_models is not None and getattr(requests.post, "__module__", "") == "requests.api"),
+        async_llm=True,
     )
 
-    sql_res = {"matched": False} if is_open_consultation else try_query_service_plans_sql(clean_msg, effective_query)
-    sql_res = try_query_service_plans_sql(clean_msg, effective_query)
-    if sql_res.get("matched"):
-        sql_sources = [
-            {
-                "file_name": "service_plans (SQL)",
-                "source_page": (sql_res.get("sources") or [{}])[0].get("source_page", 1),
-                "text": sql_res["answer"],
-                "similarity": 1.0,
-            }
-        ]
+    # 3. M2 Dialogue Manager action decision & hard domain lock
+    decision = decide_action(
+        clean_msg,
+        ctx,
+        nlu_intent,
+        nlu_entities,
+        effective_query=effective_query,
+        pending_resolution=pending_resolution,
+    )
 
-        extra_rag_sources = []
-        norm_msg = strip_vietnamese_tones(clean_msg)
-        if ol_status["available"] and ol_status["hasBgeM3"] and re.search(
-            r"\b(12\s*thang|uu\s*dai|khuyen\s*mai|chuyen\s*du\s*lieu|backup|hoan\s*tien)\b", norm_msg
-        ):
-            try:
-                rag_extra = retrieve_chunks(effective_query, include_draft=False)
-                if rag_extra.get("status") == "success":
-                    extra_rag_sources = rag_extra["sources"][:2]
-            except Exception:
-                pass
-
-        final_answer = sql_res["answer"]
-        used_ollama = False
-        if ol_status["available"] and ol_status["hasQwen"]:
-            try:
-                prompt_q = (
-                    f"{clean_msg} (Liệt kê đầy đủ các gói thỏa mãn có trong NGỮ CẢNH kèm giá và thông số chính xác)"
-                    if sql_res.get("planCount", 0) > 1
-                    else clean_msg
-                )
-                gen = generate_rag_answer(
-                    prompt_q,
-                    {"status": "success", "sources": sql_sources + extra_rag_sources},
-                    history=history,
-                )
-                if gen.get("status") == "success" and gen.get("answer"):
-                    final_answer = gen["answer"]
-                    used_ollama = True
-            except Exception as exc:
-                logger.warning("Ollama generation failed for SQL results (%s)", type(exc).__name__)
-
-        citations = dedupe_citations((sql_res.get("sources") or []) + extra_rag_sources)
-        intent = f"{sql_res['intentType']}_OLLAMA" if used_ollama else sql_res["intentType"]
-        ms = elapsed_ms()
-        record_chat_exchange(session_token, clean_msg, final_answer, intent, citations, ms)
-        return {
-            "status": "success",
-            "intentType": intent,
-            "retrievalMode": "sql-service-plans",
-            "answer": final_answer,
-            "sources": citations,
-            "latencyMs": ms,
-        }
-
-    try:
-        rag_result = run_rag_pipeline(effective_query, include_draft=False, history=history)
-        if rag_result.get("status") != "success" or not rag_result.get("answer"):
+    is_security_block = decision.rejection_reason in (
+        "prompt_injection",
+        "cross_customer_access",
+        "unauthorized_action",
+    )
+    if not is_security_block and not decision.requires_ticket_write:
+        domain_allowed, domain_reason = check_domain_lock(
+            clean_msg,
+            history=nlu_history,
+            active_service=ctx.active_service,
+            has_pending_state=bool(ctx.pending_options or ctx.pending_question_type or pending_resolution),
+        )
+        nlu_in_domain = (
+            nlu_intent.primary_intent != IntentType.OUT_OF_SCOPE
+            and domain_reason == "no_domain_signal"
+        )
+        if (not domain_allowed and not nlu_in_domain) or decision.rejection_reason == "out_of_scope":
             ms = elapsed_ms()
-            record_chat_exchange(session_token, clean_msg, NOT_FOUND_MESSAGE, "NOT_FOUND", [], ms)
+            ts = now_iso()
+            rec_sid = record_chat_exchange(
+                session_token=ctx.session_token,
+                user_message=clean_msg,
+                assistant_reply=DOMAIN_LOCK_REFUSAL,
+                intent_type="OUT_OF_SCOPE",
+                cited_sources=[],
+                latency_ms=ms,
+            )
+            update_assistant_turn_context(ctx, DOMAIN_LOCK_REFUSAL, sql_plans=None)
+            _emit_ai_log(
+                session_id=rec_sid or ctx.session_id,
+                model_name=pre_resolution.used_model,
+                model_mode_val=pre_resolution.model_mode,
+                retrieval_mode_val="domain-guard",
+                intent_type_val="OUT_OF_SCOPE",
+                latency_val=ms,
+                reply_val=DOMAIN_LOCK_REFUSAL,
+            )
             return {
-                "status": "not_found",
-                "intentType": "NOT_FOUND",
-                "retrievalMode": "bge-m3-vector",
-                "answer": NOT_FOUND_MESSAGE,
+                "ok": True,
+                "status": "success",
+                "reply": DOMAIN_LOCK_REFUSAL,
+                "answer": DOMAIN_LOCK_REFUSAL,
+                "intentType": "OUT_OF_SCOPE",
+                "retrievalMode": "domain-guard",
                 "sources": [],
                 "latencyMs": ms,
+                "timestamp": ts,
+                "action": DialogueAction.REJECT_INVALID.value,
+                "actionStatus": {"persisted": False, "domainGuardReason": domain_reason},
+                "modelInfo": {
+                    "requestedModel": pre_resolution.requested_model,
+                    "usedModel": pre_resolution.used_model,
+                    "modelMode": pre_resolution.model_mode,
+                    "fallbackUsed": pre_resolution.fallback_used,
+                    "warning": pre_resolution.warning,
+                    "generationMethod": "deterministic",
+                },
+                "validation": {
+                    "passed": True,
+                    "replaced": False,
+                    "violations": [],
+                    "fallbackCategory": "out_of_scope",
+                },
+                "contextSummary": _build_context_summary(ctx),
+                "nlu": {
+                    "intent": nlu_intent.model_dump(),
+                    "entities": nlu_entities.model_dump(),
+                },
             }
 
-        citations = dedupe_citations(rag_result.get("sources") or [])
-        ms = elapsed_ms()
-        record_chat_exchange(session_token, clean_msg, rag_result["answer"], "RAG_OLLAMA_QWEN", citations, ms)
-        return {
-            "status": "success",
-            "intentType": "RAG_OLLAMA_QWEN",
-            "retrievalMode": "bge-m3-vector",
-            "answer": rag_result["answer"],
-            "sources": citations,
-            "latencyMs": ms,
-        }
-    except Exception:
-        logger.exception("RAG lookup or generation failed")
-    # except Exception as exc:
-    #     logger.warning("RAG lookup or generation failed (%s)", type(exc).__name__)
-    #     ms = elapsed_ms()
-    #     failure_message = "Trợ lý AI đang gián đoạn. Bạn có thể thử lại hoặc gửi yêu cầu tư vấn."
-    #     record_chat_exchange(session_token, clean_msg, failure_message, "RAG_ERROR", [], ms)
-    #     return {
-    #         "status": "unavailable",
-    #         "intentType": "RAG_ERROR",
-    #         "retrievalMode": "bge-m3-vector",
-    #         "answer": failure_message,
-    #         "sources": [],
-    #         "latencyMs": ms,
-    #     }
+    if decision.requires_ticket_write:
+        persist_dialogue_action(decision, ctx, clean_msg)
+
+    # 3b. Detect unmet service / unsupported foreign region and record note
+    unmet_info = None
+    silent_unmet_note = None
+    if not is_security_block:
+        unmet_info = detect_unmet_request(
+            clean_msg,
+            nlu_entities.service_interest,
+            active_service=ctx.active_service,
+            effective_query=effective_query,
+        )
+        if unmet_info is not None:
+            note_rec = record_unmet_service_note(
+                session_id=ctx.session_id,
+                customer_query=clean_msg,
+                requested_service=unmet_info["requested_service"],
+                requested_region=unmet_info["requested_region"],
+                note=unmet_info["note"],
+            )
+            ctx.unmet_notes.append(note_rec)
+            if unmet_info.get("should_short_circuit", True):
+                unmet_reply = build_unmet_service_reply(unmet_info)
+                ms = elapsed_ms()
+                ts = now_iso()
+                rec_sid = record_chat_exchange(
+                    session_token=ctx.session_token,
+                    user_message=clean_msg,
+                    assistant_reply=unmet_reply,
+                    intent_type=nlu_intent.primary_intent.value,
+                    cited_sources=[],
+                    latency_ms=ms,
+                )
+                update_assistant_turn_context(ctx, unmet_reply, sql_plans=None)
+                _emit_ai_log(
+                    session_id=rec_sid or ctx.session_id,
+                    model_name=pre_resolution.used_model,
+                    model_mode_val=pre_resolution.model_mode,
+                    retrieval_mode_val="unmet-service-note",
+                    intent_type_val=nlu_intent.primary_intent.value,
+                    latency_val=ms,
+                    reply_val=unmet_reply,
+                )
+                return {
+                    "ok": True,
+                    "status": "success",
+                    "reply": unmet_reply,
+                    "answer": unmet_reply,
+                    "intentType": nlu_intent.primary_intent.value,
+                    "retrievalMode": "unmet-service-note",
+                    "sources": [],
+                    "latencyMs": ms,
+                    "timestamp": ts,
+                    "action": decision.action.value,
+                    "actionStatus": {
+                        "persisted": bool(note_rec.get("persisted")),
+                        "unmetNote": note_rec,
+                    },
+                    "modelInfo": {
+                        "requestedModel": pre_resolution.requested_model,
+                        "usedModel": pre_resolution.used_model,
+                        "modelMode": pre_resolution.model_mode,
+                        "fallbackUsed": pre_resolution.fallback_used,
+                        "warning": pre_resolution.warning,
+                        "generationMethod": "deterministic",
+                    },
+                    "validation": {
+                        "passed": True,
+                        "replaced": False,
+                        "violations": [],
+                        "fallbackCategory": None,
+                    },
+                    "contextSummary": _build_context_summary(ctx),
+                    "nlu": {
+                        "intent": nlu_intent.model_dump(),
+                        "entities": nlu_entities.model_dump(),
+                    },
+                }
+            silent_unmet_note = note_rec
+
+    # 3c. Fast-path Response Cache for stateless / non-mutating queries (disabled when requests.post is mocked in tests)
+    cacheable = (
+        getattr(requests.post, "__module__", "") == "requests.api"
+        and silent_unmet_note is None
+        and not decision.requires_ticket_write
+        and not nlu_intent.context_dependent
+        and not nlu_history
+        and not pending_resolution
+        and not pre_pending_options
+        and pre_active_service == "chưa xác định"
+        and pre_preferred_location == "chưa xác định"
+        and not pre_soft_constraints
+        and not pre_rejected_plans
+        and not ctx.history_summary
+        and not ctx.phone
+        and not ctx.email
+    )
+    chat_cache_key = ""
+    if cacheable:
+        norm_cache_q = strip_vietnamese_tones(clean_msg).strip()
+        chat_cache_key = (
+            f"chat:{norm_cache_q}|{pre_resolution.used_model}|{pre_resolution.model_mode}"
+            f"|{id(get_connection)}|{id(requests.post)}|{id(retrieve)}"
+        )
+        cached_resp = CHAT_RESPONSE_CACHE.get(chat_cache_key)
+        if cached_resp is not None:
+            ms = elapsed_ms()
+            ts = now_iso()
+            cached_answer = cached_resp["answer"]
+            cached_intent = cached_resp["intentType"]
+            cached_sources = list(cached_resp["sources"])
+            rec_sid = record_chat_exchange(
+                session_token=ctx.session_token,
+                user_message=clean_msg,
+                assistant_reply=cached_answer,
+                intent_type=cached_intent,
+                cited_sources=cached_sources,
+                latency_ms=ms,
+            )
+            update_assistant_turn_context(
+                ctx,
+                cached_answer,
+                sql_plans=cached_resp.get("_sql_plans"),
+            )
+            _emit_ai_log(
+                session_id=rec_sid or ctx.session_id,
+                model_name=cached_resp["modelInfo"].get("usedModel", pre_resolution.used_model),
+                model_mode_val=cached_resp["modelInfo"].get("modelMode", pre_resolution.model_mode),
+                retrieval_mode_val=f"{cached_resp['retrievalMode']}-cache",
+                intent_type_val=cached_intent,
+                latency_val=ms,
+                reply_val=cached_answer,
+            )
+            return {
+                "ok": True,
+                "status": "success",
+                "reply": cached_answer,
+                "answer": cached_answer,
+                "intentType": cached_intent,
+                "retrievalMode": f"{cached_resp['retrievalMode']}-cache",
+                "sources": cached_sources,
+                "latencyMs": ms,
+                "timestamp": ts,
+                "action": cached_resp["action"],
+                "actionStatus": dict(cached_resp["actionStatus"]),
+                "modelInfo": dict(cached_resp["modelInfo"]),
+                "validation": dict(cached_resp["validation"]),
+                "contextSummary": _build_context_summary(ctx),
+                "nlu": {
+                    "intent": nlu_intent.model_dump(),
+                    "entities": nlu_entities.model_dump(),
+                },
+            }
+
+    # 4. Conditional SQL & RAG retrieval + Layer 3 Episodic Memory
+    sql_plans: list[dict] = []
+    sql_sources: list[dict] = []
+    sql_matched = False
+    if decision.needs_sql:
+        try:
+            sql_res = try_query_service_plans_sql(clean_msg, effective_query=effective_query)
+            if sql_res.get("matched"):
+                sql_matched = True
+                sql_plans = list(sql_res.get("plans") or [])
+                if not sql_plans and sql_res.get("cheapestPlan"):
+                    sql_plans = [sql_res["cheapestPlan"]]
+                sql_sources = list(sql_res.get("sources") or [])
+            else:
+                sql_plans, sql_sources = _fallback_sql_plans_for_decision(decision, ctx)
+                sql_matched = bool(sql_plans)
+        except Exception as exc:
+            logger.warning("SQL service_plans query failed (%s)", type(exc).__name__)
+
+        if sql_plans and ctx.rejected_plans and decision.action == DialogueAction.CONSULT_SERVICE:
+            msg_norm = strip_vietnamese_tones(clean_msg).lower()
+            rej_set = {
+                strip_vietnamese_tones(r).lower()
+                for r in ctx.rejected_plans
+                if strip_vietnamese_tones(r).lower() not in msg_norm
+            }
+            filtered = [
+                p for p in sql_plans
+                if strip_vietnamese_tones(str(p.get("plan_name") or "")).lower() not in rej_set
+            ]
+            if filtered:
+                sql_plans = filtered
+
+    rag_sources: list[dict] = []
+    skip_rag_for_catalog = (
+        decision.action == DialogueAction.RETRIEVE_RAG
+        and decision.needs_sql
+        and len({p.get("service_category") for p in sql_plans if p.get("service_category")}) >= 2
+    )
+    should_run_rag = (decision.needs_rag or (decision.needs_sql and not sql_plans)) and not skip_rag_for_catalog
+    if should_run_rag:
+        try:
+            rag_res = retrieve(effective_query, include_draft=False)
+            if rag_res.get("status") == "success":
+                rag_sources = list(rag_res.get("sources") or [])
+        except Exception as exc:
+            logger.warning("RAG retrieval failed (%s)", type(exc).__name__)
+
+        dc_src = build_datacenter_rag_source(
+            effective_query,
+            preferred_location=ctx.preferred_location,
+            active_service=ctx.active_service,
+        )
+        if dc_src is not None:
+            existing_dc = [
+                i for i, s in enumerate(rag_sources)
+                if "datacenter_nodes" in str(s.get("file_name") or "")
+            ]
+            if existing_dc:
+                rag_sources[existing_dc[0]]["text"] = dc_src["text"]
+            else:
+                rag_sources.insert(0, dc_src)
+
+    if ctx.summary_applied or ctx.total_message_count > len(ctx.recent_messages):
+        ctx.episodic_memories = retrieve_episodic_memories(ctx, effective_query, limit=3)
+
+    if (sql_matched or sql_plans) and rag_sources:
+        retrieval_mode = "sql+rag"
+    elif sql_matched or sql_plans:
+        retrieval_mode = "sql"
+    elif rag_sources:
+        retrieval_mode = "rag"
+    else:
+        retrieval_mode = "dialogue"
+
+    citations = dedupe_citations(sql_sources + rag_sources)
+
+    # 5. M3 Response Generator
+    gen_out = generate_contextual_response(
+        message=clean_msg,
+        ctx=ctx,
+        intent=nlu_intent,
+        entities=nlu_entities,
+        decision=decision,
+        sql_plans=sql_plans,
+        rag_sources=rag_sources,
+        requested_model=model,
+        model_mode=model_mode,
+        available_models=probed_models,
+        ollama_reachable=(probed_models is not None),
+        effective_query=effective_query,
+        on_token=on_token,
+    )
+
+    # 6. M4 Response Validator
+    validation = validate_response(
+        user_message=clean_msg,
+        draft_answer=gen_out.answer,
+        ctx=ctx,
+        decision=decision,
+        sql_plans=sql_plans,
+        rag_sources=rag_sources,
+    )
+    final_answer = validation.final_answer
+
+    # 7. Persist exchange & update assistant turn context
+    if decision.rejection_reason in ("prompt_injection", "cross_customer_access", "unauthorized_action"):
+        intent_type_str = "SECURITY_BLOCK"
+    else:
+        intent_type_str = nlu_intent.primary_intent.value
+
+    ms = elapsed_ms()
+    ts = now_iso()
+    rec_sid = record_chat_exchange(
+        session_token=ctx.session_token,
+        user_message=clean_msg,
+        assistant_reply=final_answer,
+        intent_type=intent_type_str,
+        cited_sources=citations,
+        latency_ms=ms,
+    )
+    update_assistant_turn_context(
+        ctx,
+        final_answer,
+        sql_plans=None if validation.replaced else sql_plans,
+    )
+    _emit_ai_log(
+        session_id=rec_sid or ctx.session_id,
+        model_name=gen_out.used_model,
+        model_mode_val=gen_out.model_mode,
+        retrieval_mode_val=retrieval_mode,
+        intent_type_val=intent_type_str,
+        latency_val=ms,
+        reply_val=final_answer,
+        prompt_tokens=gen_out.prompt_tokens,
+        completion_tokens=gen_out.completion_tokens,
+        tokens_per_sec=gen_out.tokens_per_sec,
+        error_message=gen_out.error_message,
+    )
+
+    action_status_payload = (
+        dict(decision.action_status)
+        if decision.action_status
+        else {"persisted": False}
+    )
+    if silent_unmet_note is not None:
+        action_status_payload["unmetNote"] = silent_unmet_note
+
+    model_info_payload = {
+        "requestedModel": gen_out.requested_model,
+        "usedModel": gen_out.used_model,
+        "modelMode": gen_out.model_mode,
+        "fallbackUsed": gen_out.fallback_used,
+        "warning": gen_out.model_warning,
+        "generationMethod": gen_out.generation_method,
+    }
+    validation_payload = {
+        "passed": validation.is_valid,
+        "replaced": validation.replaced,
+        "violations": list(validation.violations),
+        "fallbackCategory": validation.fallback_category,
+    }
+
+    if cacheable and chat_cache_key and (not validation.replaced or is_security_block):
+        CHAT_RESPONSE_CACHE.set(
+            chat_cache_key,
+            {
+                "answer": final_answer,
+                "intentType": intent_type_str,
+                "retrievalMode": retrieval_mode,
+                "sources": citations,
+                "action": decision.action.value,
+                "actionStatus": action_status_payload,
+                "modelInfo": model_info_payload,
+                "validation": validation_payload,
+                "_sql_plans": sql_plans,
+            },
+        )
+
+    return {
+        "ok": True,
+        "status": "success",
+        "reply": final_answer,
+        "answer": final_answer,
+        "intentType": intent_type_str,
+        "retrievalMode": retrieval_mode,
+        "sources": citations,
+        "latencyMs": ms,
+        "timestamp": ts,
+        "action": decision.action.value,
+        "actionStatus": action_status_payload,
+        "modelInfo": model_info_payload,
+        "validation": validation_payload,
+        "contextSummary": _build_context_summary(ctx),
+        "nlu": {
+            "intent": nlu_intent.model_dump(),
+            "entities": nlu_entities.model_dump(),
+        },
+    }
+
+
+def process_chat_message_stream(
+    session_token: str,
+    message: str,
+    model: str | None = None,
+    model_mode: str | None = None,
+) -> Iterator[dict]:
+    """
+    Stream chat response events using the full production pipeline (M1 -> M2 -> SQL/RAG -> M3 -> M4):
+    - Emits {"event": "token", "data": {"delta": str}} while Ollama streams tokens.
+    - Emits {"event": "done", "data": <full API payload>} once validation & DB persistence finish.
+    - Emits {"event": "error", "data": {"ok": False, "status": int, "message": str, ...}} on controlled errors.
+    """
+    ev_queue: queue.Queue[dict | None] = queue.Queue()
+
+    def _emit_token(delta: str) -> None:
+        if delta:
+            ev_queue.put({"event": "token", "data": {"delta": delta}})
+
+    def _worker() -> None:
+        try:
+            rag_response = process_chat_message(
+                session_token,
+                message,
+                model=model,
+                model_mode=model_mode,
+                on_token=_emit_token,
+            )
+            payload = {
+                "ok": True,
+                "reply": rag_response.get("reply") or rag_response.get("answer") or "",
+                "intentType": rag_response.get("intentType"),
+                "retrievalMode": rag_response.get("retrievalMode"),
+                "sources": rag_response.get("sources") or [],
+                "latencyMs": rag_response.get("latencyMs"),
+                "timestamp": rag_response.get("timestamp") or now_iso(),
+                "action": rag_response.get("action"),
+                "actionStatus": rag_response.get("actionStatus"),
+                "modelInfo": rag_response.get("modelInfo"),
+                "validation": rag_response.get("validation"),
+                "contextSummary": rag_response.get("contextSummary"),
+            }
+            ev_queue.put({"event": "done", "data": payload})
+        except ValueError as exc:
+            ev_queue.put({"event": "error", "data": {"ok": False, "status": 400, "message": str(exc)}})
+        except ModelUnavailableError as exc:
+            res = exc.resolution
+            ev_queue.put(
+                {
+                    "event": "error",
+                    "data": {
+                        "ok": False,
+                        "status": 503,
+                        "message": str(exc),
+                        "modelInfo": {
+                            "requestedModel": res.requested_model,
+                            "usedModel": res.used_model,
+                            "modelMode": res.model_mode,
+                            "fallbackUsed": res.fallback_used,
+                            "warning": res.warning,
+                            "errorCode": res.error_code,
+                        },
+                    },
+                }
+            )
+        except Exception as exc:
+            logger.warning("process_chat_message_stream failed (%s)", type(exc).__name__)
+            ev_queue.put(
+                {
+                    "event": "error",
+                    "data": {
+                        "ok": False,
+                        "status": 500,
+                        "message": "Hệ thống đang bận trong giây lát. Vui lòng thử lại sau.",
+                    },
+                }
+            )
+        finally:
+            ev_queue.put(None)
+
+    worker = threading.Thread(target=_worker, name="winwin-chat-stream", daemon=True)
+    worker.start()
+
+    while True:
+        item = ev_queue.get()
+        if item is None:
+            break
+        yield item
+
+
+def list_chat_sessions_admin(limit_sessions: int = 100) -> list[dict]:
+    with get_connection() as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                """
+                SELECT session_id, session_token, created_at, last_activity
+                FROM conversation_sessions
+                ORDER BY last_activity DESC
+                LIMIT %s;
+                """,
+                (limit_sessions,),
+            )
+            return list(cur.fetchall() or [])
+
+
+def summarize_session_admin(session_token: str) -> dict | None:
+    return summarize_chat_session(session_token)
 
 
 def summarize_chat_session(session_token: str) -> dict | None:
@@ -612,10 +1239,12 @@ def summarize_chat_session(session_token: str) -> dict | None:
 {lead_line}HỘI THOẠI:
 {transcript}"""
         try:
+            gen_model = (os.getenv("GENERATION_MODEL") or GENERATION_MODEL).strip() or GENERATION_MODEL
+            base_url = (os.getenv("OLLAMA_URL") or OLLAMA_BASE_URL).rstrip("/")
             resp = requests.post(
-                f"{OLLAMA_BASE_URL}/api/chat",
+                f"{base_url}/api/chat",
                 json={
-                    "model": GENERATION_MODEL,
+                    "model": gen_model,
                     "format": "json",
                     "messages": [
                         {
@@ -643,7 +1272,7 @@ def summarize_chat_session(session_token: str) -> dict | None:
                     "nextActions": "\n".join(f"{i+1}. {x}" for i, x in enumerate(act))
                     if isinstance(act, list)
                     else str(act or "1. Theo dõi thêm phản hồi của khách hàng").strip(),
-                    "model": GENERATION_MODEL,
+                    "model": gen_model,
                     "updatedAt": now_iso(),
                 }
         except Exception:

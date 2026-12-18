@@ -2111,6 +2111,12 @@ main:focus {
   background-color: var(--optical-green);
 }
 
+.chat-panel__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .chat-panel__close {
   width: 44px;
   height: 44px;

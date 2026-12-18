@@ -1,12 +1,13 @@
 import json
 from datetime import datetime, timezone
-from backend.services.db_runtime import (
-    create_embeddings_batch,
-    detect_pgvector_column,
-    extract_uploaded_pages,
-    get_connection,
-    split_pages_into_chunks,
-)
+from pathlib import Path
+from backend.database.connection import get_connection, register_pgvector
+from backend.rag.chunking import split_pages_into_chunks
+from backend.rag.document_loader import extract_uploaded_pages
+from backend.rag.embedding import create_embeddings_batch
+from backend.rag.retriever import _detect_pgvector_column
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 def ingest_rag_document(
@@ -51,12 +52,11 @@ def ingest_rag_document(
     uploaded_at = datetime.now(timezone.utc).isoformat()
 
     with get_connection() as conn:
-        has_pgvector = detect_pgvector_column(conn)
+        has_pgvector = _detect_pgvector_column(conn)
         if has_pgvector:
             from pgvector import Vector
-            from pgvector.psycopg import register_vector
 
-            register_vector(conn)
+            register_pgvector(conn)
 
         with conn.cursor() as cur:
             cur.execute("SELECT admin_id FROM admin_users WHERE username = %s;", (admin_username,))
@@ -123,4 +123,58 @@ def ingest_rag_document(
         "documentId": document_id,
         "chunksCreated": len(chunks),
         "vectorsCreated": vectors_created,
+    }
+
+
+def ensure_rag_hnsw_index() -> dict:
+    """Tạo index HNSW trên cột embedding của rag_chunks nếu PostgreSQL có pgvector."""
+    with get_connection() as conn:
+        has_pgvector = _detect_pgvector_column(conn)
+        if not has_pgvector:
+            return {"created": False, "hasPgvector": False}
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_rag_chunks_embedding_hnsw
+                    ON rag_chunks USING hnsw (embedding vector_cosine_ops)
+                    WITH (m = 16, ef_construction = 64);
+                """
+            )
+        conn.commit()
+    return {"created": True, "hasPgvector": True}
+
+
+def sync_raw_markdown_documents(
+    raw_dir: Path | None = None,
+    admin_username: str = "admin",
+) -> dict:
+    """Quét 02_Data/raw/*.md, nạp các tài liệu chưa có trong rag_documents và đảm bảo HNSW index."""
+    target_dir = raw_dir or (_PROJECT_ROOT / "02_Data" / "raw")
+    md_files = sorted(target_dir.glob("*.md")) if target_dir.exists() else []
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT file_name FROM rag_documents;")
+            existing_names = {str(r[0]) for r in cur.fetchall() if r and r[0]}
+
+    ingested: list[dict] = []
+    skipped: list[str] = []
+    for fpath in md_files:
+        if fpath.name in existing_names:
+            skipped.append(fpath.name)
+            continue
+        res = ingest_rag_document(
+            admin_username=admin_username,
+            file_name=fpath.name,
+            status="approved",
+            raw_bytes=fpath.read_bytes(),
+        )
+        ingested.append({"fileName": fpath.name, **res})
+        existing_names.add(fpath.name)
+
+    hnsw_info = ensure_rag_hnsw_index()
+    return {
+        "ingested": ingested,
+        "skipped": skipped,
+        "hnswIndex": hnsw_info,
     }

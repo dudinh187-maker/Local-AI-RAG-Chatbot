@@ -42,3 +42,8 @@ node_modules/
 _legacy_node/
 .agents/
 skills-lock.json
+data/chats.json
+data/consultations.json
+data/subscribers.json
+reports/
+postgresql-*.zip

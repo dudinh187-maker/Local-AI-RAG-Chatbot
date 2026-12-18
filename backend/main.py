@@ -14,31 +14,49 @@ from pathlib import Path
 from urllib.parse import quote, unquote
 
 import psutil
+import anyio
 import requests
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from psycopg.rows import dict_row
+from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
-from backend.services.db_runtime import (
-    OLLAMA_BASE_URL,
-    detect_pgvector_column,
+from backend.core.datacenter_info import DATACENTER_NODES, sync_datacenter_rag_document
+from backend.core.fast_cache import CHAT_RESPONSE_CACHE
+from backend.core.response_generator import ModelUnavailableError, _get_env_model_config, _model_in_tags
+from backend.database.connection import (
     ensure_local_postgresql_started,
-    ensure_schema_and_seed,
     get_connection,
     get_db_config,
-    sync_missing_embeddings,
+)
+from backend.database.migrations import ensure_schema_extensions
+from backend.rag.embedding import MODEL_NAME as EMBEDDING_MODEL_NAME
+from backend.rag.retriever import _detect_pgvector_column, retrieve
+from backend.rag.vector_store import sync_missing_embeddings
+from backend.services.ai_observability_service import (
+    get_ai_metrics,
+    record_evaluation,
+    record_feedback,
 )
 from backend.services.chat_service import (
     check_ollama_status,
+    dedupe_citations,
+    get_chat_history,
     get_rag_engine_status,
     now_iso,
     process_chat_message,
+    process_chat_message_stream,
     summarize_chat_session,
 )
-from backend.services.rag_admin_service import ingest_rag_document
-from backend.services.sql_service import get_all_service_plans
+from backend.services.rag_admin_service import (
+    ensure_rag_hnsw_index,
+    ingest_rag_document,
+    sync_raw_markdown_documents,
+)
+from backend.services.sql_service import get_all_service_plans, strip_vietnamese_tones, try_query_service_plans_sql
+from backend.services.unmet_note_service import list_unmet_service_notes
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PUBLIC_DIR = PROJECT_ROOT / "public"
@@ -49,65 +67,7 @@ CHAT_SESSION_AGE = 7 * 24 * 60 * 60
 ADMIN_USER = os.getenv("ADMIN_USER", "admin")
 ADMIN_PASS = os.getenv("ADMIN_PASS")
 ADMIN_SECRET = os.getenv("ADMIN_SECRET") or secrets.token_urlsafe(48)
-
-DATACENTER_NODES = [
-    {
-        "id": "vnpt-nam-thang-long",
-        "code": "HAN-DC01",
-        "operator": "Data VNPT",
-        "city": "Hà Nội",
-        "address": "Khu CN Nam Thăng Long, Bắc Từ Liêm, Hà Nội",
-        "standard": "Tier 3 Uptime",
-        "power": "Dự phòng N+1",
-        "climate": "22±1°C · 50±10%",
-        "fireSystem": "Khí Nitơ (N2)",
-        "latencyMs": 4,
-        "uptime": "99.98%",
-        "status": "operational",
-    },
-    {
-        "id": "vnpt-tan-thuan",
-        "code": "SGN-DC02",
-        "operator": "Data VNPT",
-        "city": "TP. Hồ Chí Minh",
-        "address": "Khu chế xuất Tân Thuận, Quận 7, TP. Hồ Chí Minh",
-        "standard": "Tier 3 Uptime",
-        "power": "Dự phòng N+1",
-        "climate": "22±1°C · 50±10%",
-        "fireSystem": "Khí Nitơ (N2)",
-        "latencyMs": 5,
-        "uptime": "99.97%",
-        "status": "operational",
-    },
-    {
-        "id": "viettel-phap-van",
-        "code": "HAN-DC03",
-        "operator": "Data Viettel",
-        "city": "Hà Nội",
-        "address": "Km1 Pháp Vân – Cầu Giẽ, Hoàng Mai, Hà Nội",
-        "standard": "Tier 3 Uptime",
-        "power": "Dự phòng 2N",
-        "climate": "22±1°C · 50±10%",
-        "fireSystem": "Khí Nitơ (N2)",
-        "latencyMs": 3,
-        "uptime": "99.99%",
-        "status": "operational",
-    },
-    {
-        "id": "viettel-song-than",
-        "code": "SGN-DC04",
-        "operator": "Data Viettel",
-        "city": "Bình Dương – TP.HCM",
-        "address": "Khu Công nghiệp Sóng Thần, Dĩ An, Bình Dương",
-        "standard": "Tier 3 Uptime",
-        "power": "Dự phòng N+1",
-        "climate": "22±1°C · 50±10%",
-        "fireSystem": "Khí Nitơ (N2)",
-        "latencyMs": 6,
-        "uptime": "99.98%",
-        "status": "operational",
-    },
-]
+OLLAMA_BASE_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 
 
 def _to_iso(val) -> str | None:
@@ -173,7 +133,7 @@ def get_db_diagnostics() -> dict:
     checked_at = now_iso()
     try:
         with get_connection() as conn:
-            has_pgvector = detect_pgvector_column(conn)
+            has_pgvector = _detect_pgvector_column(conn)
             vec_col = "embedding" if has_pgvector else "embedding_json"
             with conn.cursor(row_factory=dict_row) as cur:
                 cur.execute(
@@ -189,12 +149,32 @@ def get_db_diagnostics() -> dict:
                         (SELECT COUNT(*) FROM conversation_sessions) AS conversation_sessions,
                         (SELECT COUNT(*) FROM chat_messages) AS chat_messages,
                         (SELECT COUNT(*) FROM contact_leads) AS contact_leads,
-                        (SELECT COUNT(*) FROM newsletter_subscribers) AS newsletter_subscribers,
-                        (SELECT COUNT(*) FROM customer_contracts) AS customer_contracts,
-                        (SELECT COUNT(*) FROM customer_contracts WHERE status = 'active' AND end_date <= CURRENT_DATE + INTERVAL '15 days') AS expiring_contracts;
+                        (SELECT COUNT(*) FROM newsletter_subscribers) AS newsletter_subscribers;
                     """
                 )
                 counts = {k: int(v) for k, v in cur.fetchone().items()}
+                counts.setdefault("customer_contracts", 0)
+                counts.setdefault("expiring_contracts", 0)
+                try:
+                    cur.execute("SELECT to_regclass('public.customer_contracts') IS NOT NULL AS exists_flag;")
+                    has_contracts_tbl = bool((cur.fetchone() or {}).get("exists_flag"))
+                except Exception:
+                    has_contracts_tbl = False
+                if has_contracts_tbl:
+                    try:
+                        cur.execute(
+                            """
+                            SELECT
+                                (SELECT COUNT(*) FROM customer_contracts) AS customer_contracts,
+                                (SELECT COUNT(*) FROM customer_contracts
+                                   WHERE status = 'active' AND end_date <= CURRENT_DATE + INTERVAL '15 days') AS expiring_contracts;
+                            """
+                        )
+                        extra = cur.fetchone() or {}
+                        counts["customer_contracts"] = int(extra.get("customer_contracts") or 0)
+                        counts["expiring_contracts"] = int(extra.get("expiring_contracts") or 0)
+                    except Exception:
+                        pass
 
         return {
             "activeDriver": f"PostgreSQL ({cfg['dbname']}) · Python psycopg",
@@ -225,18 +205,25 @@ def get_db_diagnostics() -> dict:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    try:
+        anyio.to_thread.current_default_thread_limiter().total_tokens = 160
+    except Exception:
+        pass
     ensure_local_postgresql_started()
     try:
-        ensure_schema_and_seed()
+        ensure_schema_extensions()
     except Exception as exc:
-        print("Database schema/seed warning:", exc)
-
+        print("Schema migration warning:", exc)
     ol = check_ollama_status(force=True)
     if ol.get("available") and ol.get("hasBgeM3"):
         try:
             sync_missing_embeddings()
         except Exception as exc:
             print("Vector sync warning:", exc)
+        try:
+            sync_datacenter_rag_document()
+        except Exception as exc:
+            print("Datacenter RAG sync warning:", exc)
     yield
 
 
@@ -264,6 +251,11 @@ def api_health():
         "runtime": "python-fastapi",
         "ragConnected": diagnostics.get("tableCounts", {}).get("approved_chunks", 0) > 0,
         "ragEngine": get_rag_engine_status(),
+        "modelConfig": {
+            "baseModel": (os.getenv("GENERATION_MODEL") or "qwen2.5:7b").strip() or "qwen2.5:7b",
+            "finetunedModel": (os.getenv("FINETUNED_GENERATION_MODEL") or "").strip(),
+            "activeMode": (os.getenv("ACTIVE_MODEL_MODE") or "base").strip().lower() or "base",
+        },
         "diagnostics": diagnostics,
         "timestamp": now_iso(),
     }
@@ -380,6 +372,12 @@ def customer_chat_token(request: Request) -> str | None:
     return token if re.fullmatch(r"web-[0-9a-f]{48}", token) else None
 
 
+class ChatRequest(BaseModel):
+    message: str | None = None
+    model: str | None = None
+    modelMode: str | None = None
+
+
 @app.get("/api/chat/history")
 def api_chat_history(request: Request, response: Response):
     response.headers["Cache-Control"] = "no-store"
@@ -387,80 +385,64 @@ def api_chat_history(request: Request, response: Response):
     if not token:
         return {"ok": True, "messages": []}
 
-    with get_connection() as conn:
-        with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute(
-                """
-                SELECT cm.role, cm.content, cm.cited_sources, cm.latency_ms, cm.created_at
-                FROM chat_messages cm
-                JOIN conversation_sessions cs ON cs.session_id = cm.session_id
-                WHERE cs.session_token = %s
-                ORDER BY cm.message_id DESC
-                LIMIT 60;
-                """,
-                (token,),
-            )
-            rows = cur.fetchall()
-
     return {
         "ok": True,
-        "messages": [
-            {
-                "role": row["role"],
-                "content": row["content"],
-                "sources": (
-                    json.loads(row["cited_sources"])
-                    if isinstance(row["cited_sources"], str)
-                    else row["cited_sources"] or []
-                ),
-                "latencyMs": row["latency_ms"],
-                "timestamp": _to_iso(row["created_at"]),
-            }
-            for row in reversed(rows)
-        ],
+        "messages": get_chat_history(token),
     }
 
 
-# @app.post("/api/chat")
-# def api_chat(body: dict, request: Request, response: Response):
-#     message = str(body.get("message") or "").strip()
-#     if not message:
-#         return JSONResponse(status_code=400, content={"ok": False, "message": "Vui lòng nhập nội dung tin nhắn."})
+@app.post("/api/chat/reset")
+def api_chat_reset(request: Request, response: Response):
+    new_token = f"web-{secrets.token_hex(24)}"
+    response.headers["Cache-Control"] = "no-store"
+    response.set_cookie(
+        CHAT_SESSION_COOKIE,
+        new_token,
+        max_age=CHAT_SESSION_AGE,
+        path="/api/chat",
+        httponly=True,
+        samesite="lax",
+        secure=request.url.scheme == "https",
+    )
+    return {
+        "ok": True,
+        "message": "Đã tạo cuộc hội thoại mới.",
+    }
 
-#     session_token = customer_chat_token(request) or f"web-{secrets.token_hex(24)}"
-#     rag_response = process_chat_message(session_token, message)
-#     response.headers["Cache-Control"] = "no-store"
-#     response.set_cookie(
-#         CHAT_SESSION_COOKIE,
-#         session_token,
-#         max_age=CHAT_SESSION_AGE,
-#         path="/api/chat",
-#         httponly=True,
-#         samesite="lax",
-#         secure=request.url.scheme == "https",
-#     )
-#     return {
-#         "ok": True,
-#         "reply": rag_response["answer"],
-#         "intentType": rag_response.get("intentType"),
-#         "retrievalMode": rag_response.get("retrievalMode"),
-#         "sources": rag_response.get("sources") or [],
-#         "latencyMs": rag_response.get("latencyMs"),
-#         "timestamp": now_iso(),
-#     }
 
 @app.post("/api/chat")
-def api_chat(body: dict, request: Request, response: Response):
-    message = str(body.get("message") or "").strip()
+def api_chat(body: ChatRequest, request: Request, response: Response):
+    message = str(body.message or "").strip()
     if not message:
         return JSONResponse(status_code=400, content={"ok": False, "message": "Vui lòng nhập nội dung tin nhắn."})
 
     session_token = customer_chat_token(request) or f"web-{secrets.token_hex(24)}"
-    rag_response = process_chat_message(session_token, message) or {}
-    reply_text = (
-        rag_response.get("answer")
-        or "Xin lỗi, hệ thống AI đang quá tải tạm thời. Bạn vui lòng thử gửi lại tin nhắn sau ít giây."
-    )
+    try:
+        rag_response = process_chat_message(
+            session_token,
+            message,
+            model=body.model,
+            model_mode=body.modelMode,
+        )
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "message": str(exc)})
+    except ModelUnavailableError as exc:
+        res = exc.resolution
+        return JSONResponse(
+            status_code=503,
+            content={
+                "ok": False,
+                "message": str(exc),
+                "modelInfo": {
+                    "requestedModel": res.requested_model,
+                    "usedModel": res.used_model,
+                    "modelMode": res.model_mode,
+                    "fallbackUsed": res.fallback_used,
+                    "warning": res.warning,
+                    "errorCode": res.error_code,
+                },
+            },
+        )
 
     response.headers["Cache-Control"] = "no-store"
     response.set_cookie(
@@ -474,13 +456,58 @@ def api_chat(body: dict, request: Request, response: Response):
     )
     return {
         "ok": True,
-        "reply": reply_text,
-        "intentType": rag_response.get("intentType") or "FALLBACK",
-        "retrievalMode": rag_response.get("retrievalMode") or "none",
+        "reply": rag_response.get("reply") or rag_response.get("answer") or "",
+        "intentType": rag_response.get("intentType"),
+        "retrievalMode": rag_response.get("retrievalMode"),
         "sources": rag_response.get("sources") or [],
-        "latencyMs": rag_response.get("latencyMs") or 0,
-        "timestamp": now_iso(),
+        "latencyMs": rag_response.get("latencyMs"),
+        "timestamp": rag_response.get("timestamp") or now_iso(),
+        "action": rag_response.get("action"),
+        "actionStatus": rag_response.get("actionStatus"),
+        "modelInfo": rag_response.get("modelInfo"),
+        "validation": rag_response.get("validation"),
+        "contextSummary": rag_response.get("contextSummary"),
     }
+
+
+@app.post("/api/chat/stream")
+def api_chat_stream(body: ChatRequest, request: Request):
+    message = str(body.message or "").strip()
+    if not message:
+        return JSONResponse(status_code=400, content={"ok": False, "message": "Vui lòng nhập nội dung tin nhắn."})
+
+    session_token = customer_chat_token(request) or f"web-{secrets.token_hex(24)}"
+
+    def _sse_generator():
+        for ev in process_chat_message_stream(
+            session_token,
+            message,
+            model=body.model,
+            model_mode=body.modelMode,
+        ):
+            ev_name = ev.get("event", "message")
+            ev_data = json.dumps(ev.get("data") or {}, ensure_ascii=False)
+            yield f"event: {ev_name}\ndata: {ev_data}\n\n"
+
+    stream_resp = StreamingResponse(
+        _sse_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+        },
+    )
+    stream_resp.set_cookie(
+        CHAT_SESSION_COOKIE,
+        session_token,
+        max_age=CHAT_SESSION_AGE,
+        path="/api/chat",
+        httponly=True,
+        samesite="lax",
+        secure=request.url.scheme == "https",
+    )
+    return stream_resp
+
 
 # ==========================================================================
 # 2. Admin Auth & Dashboard Endpoints
@@ -505,7 +532,7 @@ async def api_admin_login(request: Request, response: Response):
     password = str(body.get("password") or "")
 
     if not ADMIN_PASS:
-        raise HTTPException(status_code=503, detail="Mật khẩu quản trị chưa được cấu hình trong tệp .env (ADMIN_PASS).")
+        raise HTTPException(status_code=503, detail="Mật khẩu quản trị chưa được cấu hình.")
     if username != ADMIN_USER or not secrets.compare_digest(password.encode("utf-8"), ADMIN_PASS.encode("utf-8")):
         return JSONResponse(
             status_code=401,
@@ -561,7 +588,7 @@ def api_admin_overview(_admin: str = Depends(require_admin)):
     diagnostics = get_db_diagnostics()
 
     with get_connection() as conn:
-        has_pgvector = detect_pgvector_column(conn)
+        has_pgvector = _detect_pgvector_column(conn)
         vec_col = "embedding" if has_pgvector else "embedding_json"
 
         with conn.cursor(row_factory=dict_row) as cur:
@@ -617,9 +644,11 @@ def api_admin_overview(_admin: str = Depends(require_admin)):
                     "userMessage": m.get("user_message") or "",
                     "agentReply": m["agent_reply"],
                     "intentType": m.get("intent_type") or "RAG",
-                    "citedSources": json.loads(m["cited_sources"])
-                    if isinstance(m.get("cited_sources"), str)
-                    else (m.get("cited_sources") or []),
+                    "citedSources": dedupe_citations(
+                        json.loads(m["cited_sources"])
+                        if isinstance(m.get("cited_sources"), str)
+                        else (m.get("cited_sources") or [])
+                    ),
                     "latencyMs": m.get("latency_ms"),
                     "createdAt": _to_iso(m.get("created_at")),
                 }
@@ -677,7 +706,9 @@ def api_admin_overview(_admin: str = Depends(require_admin)):
                         "role": row["role"],
                         "content": row["content"],
                         "intentType": row.get("intent_type"),
-                        "citedSources": json.loads(cs_raw) if isinstance(cs_raw, str) else (cs_raw or []),
+                        "citedSources": dedupe_citations(
+                            json.loads(cs_raw) if isinstance(cs_raw, str) else (cs_raw or [])
+                        ),
                         "latencyMs": row.get("latency_ms"),
                         "createdAt": _to_iso(row.get("created_at")),
                     }
@@ -694,7 +725,7 @@ def api_admin_overview(_admin: str = Depends(require_admin)):
             cur.execute("SELECT * FROM service_plans ORDER BY service_category, price_vnd ASC;")
             service_plans = []
             for p in cur.fetchall():
-                p["price_vnd"] = int(p["price_vnd"])if p.get("price_vnd") is not None else 0
+                p["price_vnd"] = int(p["price_vnd"]) if p.get("price_vnd") is not None else None
                 service_plans.append(p)
 
             cur.execute(
@@ -770,154 +801,13 @@ def api_admin_overview(_admin: str = Depends(require_admin)):
         "ragChunks": rag_chunks,
     }
 
-@app.get("/api/admin/contracts")
-def api_list_contracts(
-    status: str | None = None,
-    expiring_days: int | None = None,
-    search: str | None = None,
-    _admin: str = Depends(require_admin),
-):
-    conditions = []
-    params = []
 
-    if status and status in ("active", "expiring_soon", "expired", "cancelled"):
-        conditions.append("c.status = %s")
-        params.append(status)
-
-    if expiring_days is not None and expiring_days > 0:
-        conditions.append("c.status = 'active' AND c.end_date <= CURRENT_DATE + (%s * INTERVAL '1 day')")
-        params.append(expiring_days)
-
-    if search and search.strip():
-        kw = f"%{search.strip()}%"
-        conditions.append("(c.contract_code ILIKE %s OR c.customer_name ILIKE %s OR c.customer_phone ILIKE %s)")
-        params.extend([kw, kw, kw])
-
-    where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-
-    with get_connection() as conn:
-        with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute(
-                f"""
-                SELECT
-                    c.*,
-                    sp.plan_name,
-                    (c.end_date - CURRENT_DATE) AS days_remaining
-                FROM customer_contracts c
-                LEFT JOIN service_plans sp ON sp.plan_code = c.plan_code
-                {where_clause}
-                ORDER BY c.end_date ASC, c.contract_id DESC;
-                """,
-                params,
-            )
-            rows = cur.fetchall()
-
-    contracts = []
-    for r in rows:
-        r["total_amount"] = int(r["total_amount"])
-        r["days_remaining"] = int(r["days_remaining"])
-        r["start_date"] = _to_iso(r["start_date"])
-        r["end_date"] = _to_iso(r["end_date"])
-        r["created_at"] = _to_iso(r["created_at"])
-        r["updated_at"] = _to_iso(r.get("updated_at"))
-        contracts.append(r)
-
-    return {"ok": True, "total": len(contracts), "contracts": contracts}
+@app.get("/api/admin/unmet-notes")
+def api_admin_unmet_notes(limit: int = 100, _admin: str = Depends(require_admin)):
+    notes = list_unmet_service_notes(limit=limit)
+    return {"ok": True, "count": len(notes), "notes": notes}
 
 
-@app.post("/api/admin/contracts", status_code=201)
-async def api_create_contract(request: Request, _admin: str = Depends(require_admin)):
-    body = await request.json()
-    contract_code = str(body.get("contract_code") or "").strip().upper()
-    customer_name = str(body.get("customer_name") or "").strip()
-    customer_phone = re.sub(r"[\s.\-()]", "", str(body.get("customer_phone") or "").strip())
-    customer_email = str(body.get("customer_email") or "").strip() or None
-    plan_code = str(body.get("plan_code") or "").strip() or None
-    service_summary = str(body.get("service_summary") or "").strip() or None
-    start_date = str(body.get("start_date") or "").strip()
-    end_date = str(body.get("end_date") or "").strip()
-    billing_cycle = str(body.get("billing_cycle") or "monthly").strip()
-    total_amount = int(body.get("total_amount") or 0)
-    status = str(body.get("status") or "active").strip()
-    notes = str(body.get("notes") or "").strip() or None
-
-    if len(contract_code) < 2 or len(customer_name) < 2 or not customer_phone or not start_date or not end_date:
-        raise HTTPException(status_code=400, detail="Vui lòng nhập đầy đủ mã HĐ, tên khách, SĐT, ngày bắt đầu và ngày kết thúc.")
-    if end_date < start_date:
-        raise HTTPException(status_code=400, detail="Ngày kết thúc không được nhỏ hơn ngày bắt đầu.")
-
-    try:
-        with get_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO customer_contracts (
-                        contract_code, customer_name, customer_phone, customer_email,
-                        plan_code, service_summary, start_date, end_date,
-                        billing_cycle, total_amount, status, notes, created_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    RETURNING contract_id, contract_code;
-                    """,
-                    (
-                        contract_code, customer_name, customer_phone, customer_email,
-                        plan_code, service_summary, start_date, end_date,
-                        billing_cycle, total_amount, status, notes, now_iso(),
-                    ),
-                )
-                created = cur.fetchone()
-            conn.commit()
-    except Exception as exc:
-        err_msg = str(exc)
-        if "unique" in err_msg.lower():
-            raise HTTPException(status_code=409, detail=f"Mã hợp đồng '{contract_code}' đã tồn tại.") from exc
-        if "foreign key" in err_msg.lower():
-            raise HTTPException(status_code=400, detail=f"Mã gói '{plan_code}' không tồn tại trong service_plans.") from exc
-        raise HTTPException(status_code=400, detail=f"Lỗi lưu hợp đồng: {err_msg}") from exc
-
-    return {"ok": True, "contractId": created[0], "contractCode": created[1]}
-
-
-@app.patch("/api/admin/contracts/{contract_id}")
-async def api_update_contract(contract_id: int, request: Request, _admin: str = Depends(require_admin)):
-    body = await request.json()
-    allowed = {
-        "customer_name", "customer_phone", "customer_email", "plan_code",
-        "service_summary", "start_date", "end_date", "billing_cycle",
-        "total_amount", "status", "notes",
-    }
-    updates = {k: v for k, v in body.items() if k in allowed}
-    if not updates:
-        raise HTTPException(status_code=400, detail="Không có trường dữ liệu hợp lệ để cập nhật.")
-
-    updates["updated_at"] = now_iso()
-    set_clauses = [f"{col} = %s" for col in updates.keys()]
-    params = list(updates.values()) + [contract_id]
-
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                f"UPDATE customer_contracts SET {', '.join(set_clauses)} WHERE contract_id = %s;",
-                params,
-            )
-            changed = cur.rowcount
-        conn.commit()
-
-    if changed == 0:
-        raise HTTPException(status_code=404, detail="Không tìm thấy hợp đồng cần cập nhật.")
-    return {"ok": True}
-
-
-@app.delete("/api/admin/contracts/{contract_id}")
-def api_delete_contract(contract_id: int, _admin: str = Depends(require_admin)):
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute("DELETE FROM customer_contracts WHERE contract_id = %s;", (contract_id,))
-            changed = cur.rowcount
-        conn.commit()
-
-    if changed == 0:
-        raise HTTPException(status_code=404, detail="Không tìm thấy hợp đồng cần xóa.")
-    return {"ok": True}
 @app.post("/api/admin/chats/{session_token}/summarize")
 def api_summarize_chat(session_token: str, _admin: str = Depends(require_admin)):
     summary = summarize_chat_session(session_token)
@@ -1101,6 +991,571 @@ def api_delete_rag_document(doc_id: int, _admin: str = Depends(require_admin)):
 def api_sync_vectors(_admin: str = Depends(require_admin)):
     result = sync_missing_embeddings()
     return {"ok": True, **result}
+
+
+@app.get("/api/admin/contracts")
+def api_list_contracts(
+    status: str | None = None,
+    expiring_days: int | None = None,
+    search: str | None = None,
+    _admin: str = Depends(require_admin),
+):
+    conditions = []
+    params = []
+
+    if status and status in ("active", "expiring_soon", "expired", "cancelled"):
+        conditions.append("c.status = %s")
+        params.append(status)
+
+    if expiring_days is not None and expiring_days > 0:
+        conditions.append("c.status = 'active' AND c.end_date <= CURRENT_DATE + (%s * INTERVAL '1 day')")
+        params.append(expiring_days)
+
+    if search and search.strip():
+        kw = f"%{search.strip()}%"
+        conditions.append("(c.contract_code ILIKE %s OR c.customer_name ILIKE %s OR c.customer_phone ILIKE %s)")
+        params.extend([kw, kw, kw])
+
+    where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+
+    with get_connection() as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                f"""
+                SELECT
+                    c.*,
+                    sp.plan_name,
+                    (c.end_date - CURRENT_DATE) AS days_remaining
+                FROM customer_contracts c
+                LEFT JOIN service_plans sp ON sp.plan_code = c.plan_code
+                {where_clause}
+                ORDER BY c.end_date ASC, c.contract_id DESC;
+                """,
+                params,
+            )
+            rows = cur.fetchall()
+
+    contracts = []
+    for r in rows:
+        r["total_amount"] = round(float(r["total_amount"]), 2)
+        r["days_remaining"] = int(r["days_remaining"])
+        r["start_date"] = _to_iso(r["start_date"])
+        r["end_date"] = _to_iso(r["end_date"])
+        r["created_at"] = _to_iso(r["created_at"])
+        r["updated_at"] = _to_iso(r.get("updated_at"))
+        contracts.append(r)
+
+    return {"ok": True, "total": len(contracts), "contracts": contracts}
+
+
+@app.post("/api/admin/contracts", status_code=201)
+async def api_create_contract(request: Request, _admin: str = Depends(require_admin)):
+    body = await request.json()
+    contract_code = str(body.get("contract_code") or "").strip().upper()
+    customer_name = str(body.get("customer_name") or "").strip()
+    customer_phone = re.sub(r"[\s.\-()]", "", str(body.get("customer_phone") or "").strip())
+    customer_email = str(body.get("customer_email") or "").strip() or None
+    plan_code = str(body.get("plan_code") or "").strip() or None
+    service_summary = str(body.get("service_summary") or "").strip() or None
+    start_date = str(body.get("start_date") or "").strip()
+    end_date = str(body.get("end_date") or "").strip()
+    billing_cycle = str(body.get("billing_cycle") or "monthly").strip()
+    total_amount = round(float(body.get("total_amount") or 0), 2)
+    status = str(body.get("status") or "active").strip()
+    notes = str(body.get("notes") or "").strip() or None
+
+    if len(contract_code) < 2 or len(customer_name) < 2 or not customer_phone or not start_date or not end_date:
+        raise HTTPException(status_code=400, detail="Vui lòng nhập đầy đủ mã HĐ, tên khách, SĐT, ngày bắt đầu và ngày kết thúc.")
+    if end_date < start_date:
+        raise HTTPException(status_code=400, detail="Ngày kết thúc không được nhỏ hơn ngày bắt đầu.")
+
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO customer_contracts (
+                        contract_code, customer_name, customer_phone, customer_email,
+                        plan_code, service_summary, start_date, end_date,
+                        billing_cycle, total_amount, status, notes, created_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING contract_id, contract_code;
+                    """,
+                    (
+                        contract_code, customer_name, customer_phone, customer_email,
+                        plan_code, service_summary, start_date, end_date,
+                        billing_cycle, total_amount, status, notes, now_iso(),
+                    ),
+                )
+                created = cur.fetchone()
+            conn.commit()
+    except Exception as exc:
+        err_msg = str(exc)
+        if "unique" in err_msg.lower():
+            raise HTTPException(status_code=409, detail=f"Mã hợp đồng '{contract_code}' đã tồn tại.") from exc
+        if "foreign key" in err_msg.lower():
+            raise HTTPException(status_code=400, detail=f"Mã gói '{plan_code}' không tồn tại trong service_plans.") from exc
+        raise HTTPException(status_code=400, detail=f"Lỗi lưu hợp đồng: {err_msg}") from exc
+
+    return {"ok": True, "contractId": created[0], "contractCode": created[1]}
+
+
+@app.patch("/api/admin/contracts/{contract_id}")
+async def api_update_contract(contract_id: int, request: Request, _admin: str = Depends(require_admin)):
+    body = await request.json()
+    allowed = {
+        "customer_name", "customer_phone", "customer_email", "plan_code",
+        "service_summary", "start_date", "end_date", "billing_cycle",
+        "total_amount", "status", "notes",
+    }
+    updates = {k: v for k, v in body.items() if k in allowed}
+    if not updates:
+        raise HTTPException(status_code=400, detail="Không có trường dữ liệu hợp lệ để cập nhật.")
+
+    updates["updated_at"] = now_iso()
+    set_clauses = [f"{col} = %s" for col in updates.keys()]
+    params = list(updates.values()) + [contract_id]
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"UPDATE customer_contracts SET {', '.join(set_clauses)} WHERE contract_id = %s;",
+                params,
+            )
+            changed = cur.rowcount
+        conn.commit()
+
+    if changed == 0:
+        raise HTTPException(status_code=404, detail="Không tìm thấy hợp đồng cần cập nhật.")
+    return {"ok": True}
+
+
+@app.delete("/api/admin/contracts/{contract_id}")
+def api_delete_contract(contract_id: int, _admin: str = Depends(require_admin)):
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM customer_contracts WHERE contract_id = %s;", (contract_id,))
+            changed = cur.rowcount
+        conn.commit()
+
+    if changed == 0:
+        raise HTTPException(status_code=404, detail="Không tìm thấy hợp đồng cần xóa.")
+    return {"ok": True}
+
+
+# ==========================================================================
+# 2b. Standardized 10 Backend APIs (Mục 12 Checklist)
+# ==========================================================================
+_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+
+
+class KnowledgeSearchRequest(BaseModel):
+    q: str | None = None
+    query: str | None = None
+    top_k: int = 5
+    include_draft: bool = False
+
+
+class FeedbackRequest(BaseModel):
+    rating: int
+    isHelpful: bool | None = None
+    comment: str | None = None
+    messageId: int | None = None
+    sessionId: str | None = None
+    modelName: str | None = None
+
+
+class SupportTicketRequest(BaseModel):
+    customerName: str | None = None
+    phone: str | None = None
+    email: str | None = None
+    serviceInterest: str | None = None
+    issueSummary: str | None = None
+    priority: str = "normal"
+
+
+class EvaluateRequest(BaseModel):
+    tag: str = "api_eval"
+    cases: list[dict] | None = None
+    limit: int = 5
+    mode: str = "chat"
+
+
+class ModelSwitchRequest(BaseModel):
+    model: str | None = None
+    mode: str | None = None
+
+
+def _run_knowledge_search(query: str, top_k: int = 5, include_draft: bool = False) -> dict:
+    clean_q = (query or "").strip()
+    if not clean_q:
+        raise HTTPException(status_code=400, detail="Tham số tìm kiếm 'q' không được để trống.")
+    k = max(1, min(int(top_k or 5), 20))
+    try:
+        res = retrieve(clean_q, include_draft=bool(include_draft), top_k=k)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Lỗi truy xuất tri thức RAG: {exc}") from exc
+    sources = res.get("sources") or []
+    return {
+        "ok": True,
+        "query": clean_q,
+        "status": res.get("status", "not_found"),
+        "total": len(sources),
+        "results": sources,
+    }
+
+
+@app.get("/api/services")
+def api_services_list(
+    category: str | None = None,
+    max_price: int | None = None,
+    search: str | None = None,
+):
+    plans = get_all_service_plans()
+    filtered = plans
+    if category and category.strip():
+        cat_upper = category.strip().upper()
+        filtered = [p for p in filtered if str(p.get("service_category") or "").upper() == cat_upper]
+    if max_price is not None and max_price > 0:
+        filtered = [
+            p for p in filtered if p.get("price_vnd") is not None and int(p["price_vnd"]) <= int(max_price)
+        ]
+    if search and search.strip():
+        kw = strip_vietnamese_tones(search.strip())
+        filtered = [
+            p
+            for p in filtered
+            if kw
+            in strip_vietnamese_tones(
+                " ".join(
+                    str(p.get(f) or "")
+                    for f in ("plan_code", "plan_name", "service_category", "cpu_model", "service_details", "promotion")
+                )
+            )
+        ]
+    return {"ok": True, "total": len(filtered), "services": filtered}
+
+
+@app.get("/api/services/{service_id}")
+def api_service_detail(service_id: str):
+    key = (service_id or "").strip()
+    plans = get_all_service_plans()
+    for p in plans:
+        if key.isdigit() and p.get("plan_id") is not None and str(p["plan_id"]) == key:
+            return {"ok": True, "service": p}
+        if str(p.get("plan_code") or "").strip().lower() == key.lower():
+            return {"ok": True, "service": p}
+    raise HTTPException(status_code=404, detail=f"Không tìm thấy dịch vụ '{key}'.")
+
+
+@app.get("/api/knowledge/search")
+def api_knowledge_search_get(q: str = "", top_k: int = 5, include_draft: bool = False):
+    return _run_knowledge_search(q, top_k=top_k, include_draft=include_draft)
+
+
+@app.post("/api/knowledge/search")
+def api_knowledge_search_post(body: KnowledgeSearchRequest):
+    return _run_knowledge_search(
+        body.q or body.query or "",
+        top_k=body.top_k,
+        include_draft=body.include_draft,
+    )
+
+
+@app.post("/api/feedback", status_code=201)
+def api_submit_feedback(body: FeedbackRequest, request: Request):
+    resolved_session_id: str | None = None
+    candidate = (body.sessionId or "").strip() or (customer_chat_token(request) or "")
+    if candidate:
+        try:
+            with get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT session_id FROM conversation_sessions WHERE session_id = %s OR session_token = %s LIMIT 1;",
+                        (candidate, candidate),
+                    )
+                    row = cur.fetchone()
+                    if row:
+                        resolved_session_id = str(row[0])
+        except Exception:
+            resolved_session_id = None
+
+    try:
+        res = record_feedback(
+            rating=body.rating,
+            session_id=resolved_session_id,
+            message_id=body.messageId,
+            is_helpful=body.isHelpful,
+            comment=body.comment,
+            model_name=body.modelName,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, **res}
+
+
+@app.post("/api/support/ticket", status_code=201)
+def api_create_support_ticket(body: SupportTicketRequest, request: Request):
+    issue_summary = str(body.issueSummary or "").strip()
+    if len(issue_summary) < 5:
+        raise HTTPException(status_code=400, detail="Vui lòng mô tả vấn đề hỗ trợ từ 5 ký tự trở lên.")
+
+    priority = str(body.priority or "normal").strip().lower()
+    if priority not in ("low", "normal", "high", "urgent"):
+        raise HTTPException(status_code=400, detail="Mức ưu tiên không hợp lệ (chọn: low, normal, high, urgent).")
+
+    phone = re.sub(r"[\s.\-()]", "", str(body.phone or "").strip()) or None
+    if phone and not re.match(r"^(0|\+84)\d{8,10}$", phone):
+        raise HTTPException(status_code=400, detail="Số điện thoại chưa đúng định dạng tại Việt Nam.")
+
+    email = str(body.email or "").strip() or None
+    if email and not re.match(r"^[^\s@]+@[^\s@]+\.[^\s@]+$", email):
+        raise HTTPException(status_code=400, detail="Địa chỉ email chưa hợp lệ.")
+
+    customer_name = str(body.customerName or "").strip() or "Khách hàng từ API"
+    service_interest = str(body.serviceInterest or "").strip() or None
+    session_token = customer_chat_token(request)
+    session_id = None
+    if session_token:
+        try:
+            with get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT session_id FROM conversation_sessions WHERE session_token = %s LIMIT 1;",
+                        (session_token,),
+                    )
+                    s_row = cur.fetchone()
+                    if s_row:
+                        session_id = str(s_row[0])
+        except Exception:
+            session_id = None
+
+    ticket_code = f"TKT-{secrets.token_hex(3).upper()}"
+    ts = now_iso()
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO support_tickets (
+                    ticket_code, session_id, profile_id, ticket_type, dialogue_action,
+                    priority, status, customer_name, phone, email, service_interest,
+                    issue_summary, context_snapshot, assigned_team, created_at, updated_at
+                )
+                VALUES (%s, %s, %s, 'support_ticket', 'create_support_ticket', %s, 'open', %s, %s, %s, %s, %s, '{}'::jsonb, 'CSKH', %s, %s)
+                RETURNING ticket_id, ticket_code;
+                """,
+                (
+                    ticket_code,
+                    session_id,
+                    None,
+                    priority,
+                    customer_name,
+                    phone,
+                    email,
+                    service_interest,
+                    issue_summary[:1000],
+                    ts,
+                    ts,
+                ),
+            )
+            created = cur.fetchone()
+        conn.commit()
+
+    return {
+        "ok": True,
+        "ticketId": int(created[0]) if created else None,
+        "ticketCode": str(created[1]) if created else ticket_code,
+        "status": "open",
+        "priority": priority,
+        "createdAt": ts,
+    }
+
+
+@app.post("/api/ai/evaluate")
+def api_ai_evaluate(body: EvaluateRequest, _admin: str = Depends(require_admin)):
+    eval_cases = body.cases
+    if not eval_cases:
+        eval_file = PROJECT_ROOT / "backend" / "eval_set.json"
+        if not eval_file.exists():
+            raise HTTPException(status_code=404, detail="Không tìm thấy file eval_set.json mặc định.")
+        eval_cases = json.loads(eval_file.read_text(encoding="utf-8"))
+
+    max_cases = max(1, min(int(body.limit or 5), 25))
+    selected = list(eval_cases)[:max_cases]
+    mode = (body.mode or "chat").strip().lower()
+    base_model, ft_model, active_mode, _ = _get_env_model_config()
+    active_model = ft_model if (active_mode == "finetuned" and ft_model) else base_model
+
+    results: list[dict] = []
+    passed = 0
+    latencies: list[int] = []
+    for idx, case in enumerate(selected, start=1):
+        q = str(case.get("question") or "").strip()
+        if not q:
+            continue
+        t0 = time.perf_counter()
+        if mode == "offline":
+            sql_res = try_query_service_plans_sql(q)
+            ans = str(sql_res.get("answer") or "")
+            route = "sql" if sql_res.get("matched") else "offline_no_match"
+            lat_ms = int(round((time.perf_counter() - t0) * 1000))
+        else:
+            chat_res = process_chat_message(f"eval-{secrets.token_hex(12)}", q)
+            ans = str(chat_res.get("reply") or chat_res.get("answer") or "")
+            route = str(chat_res.get("retrievalMode") or chat_res.get("intentType") or "unknown")
+            lat_ms = int(chat_res.get("latencyMs") or round((time.perf_counter() - t0) * 1000))
+
+        expected_kws = [str(k).lower() for k in (case.get("expected_keywords") or [])]
+        forbidden_kws = [str(k).lower() for k in (case.get("forbidden_keywords") or [])]
+        low_ans = ans.lower()
+        kw_ok = True if not expected_kws else any(k in low_ans for k in expected_kws)
+        no_bleed = True if not forbidden_kws else all(k not in low_ans for k in forbidden_kws)
+        case_pass = bool(ans) and kw_ok and no_bleed
+        if case_pass:
+            passed += 1
+        latencies.append(lat_ms)
+        results.append(
+            {
+                "id": case.get("id") or f"case_{idx}",
+                "route": route,
+                "kwOk": kw_ok,
+                "noBleed": no_bleed,
+                "passed": case_pass,
+                "latencyMs": lat_ms,
+            }
+        )
+
+    total_ran = len(results)
+    accuracy = round((passed / total_ran) * 100, 2) if total_ran else 0.0
+    avg_lat = round(sum(latencies) / total_ran, 2) if total_ran else 0.0
+    saved = record_evaluation(
+        tag=body.tag,
+        model_name=active_model,
+        total_cases=total_ran,
+        passed_cases=passed,
+        keyword_accuracy=accuracy,
+        avg_latency_ms=avg_lat,
+        details=results,
+    )
+    return {
+        "ok": True,
+        **saved,
+        "summary": {
+            "totalCases": total_ran,
+            "passedCases": passed,
+            "keywordAccuracy": accuracy,
+            "avgLatencyMs": avg_lat,
+        },
+        "results": results,
+    }
+
+
+@app.get("/api/ai/status")
+def api_ai_status():
+    ol = check_ollama_status()
+    base_model, ft_model, active_mode, allow_fallback = _get_env_model_config()
+    active_model = ft_model if (active_mode == "finetuned" and ft_model) else base_model
+    diag = get_db_diagnostics()
+    return {
+        "ok": True,
+        "provider": "ollama",
+        "ollama": ol,
+        "modelConfig": {
+            "baseModel": base_model,
+            "finetunedModel": ft_model,
+            "activeMode": active_mode,
+            "allowFallback": allow_fallback,
+        },
+        "activeModel": active_model,
+        "embeddingModel": EMBEDDING_MODEL_NAME,
+        "ragConnected": diag.get("tableCounts", {}).get("approved_chunks", 0) > 0,
+        "timestamp": now_iso(),
+    }
+
+
+@app.get("/api/ai/models")
+def api_ai_models():
+    ol = check_ollama_status()
+    base_model, ft_model, active_mode, allow_fallback = _get_env_model_config()
+    active_model = ft_model if (active_mode == "finetuned" and ft_model) else base_model
+    return {
+        "ok": True,
+        "available": ol.get("available", False),
+        "models": ol.get("models") or [],
+        "baseModel": base_model,
+        "finetunedModel": ft_model,
+        "activeMode": active_mode,
+        "activeModel": active_model,
+        "allowFallback": allow_fallback,
+    }
+
+
+@app.post("/api/ai/models/switch")
+def api_ai_models_switch(body: ModelSwitchRequest, _admin: str = Depends(require_admin)):
+    req_model = (body.model or "").strip()
+    req_mode = (body.mode or "").strip().lower()
+
+    if req_mode and req_mode not in ("base", "finetuned"):
+        raise HTTPException(status_code=400, detail="Chế độ model không hợp lệ (chỉ hỗ trợ 'base' hoặc 'finetuned').")
+    if req_model and not _MODEL_NAME_RE.fullmatch(req_model):
+        raise HTTPException(status_code=400, detail="Tên model chứa ký tự không hợp lệ.")
+    if not req_model and not req_mode:
+        raise HTTPException(status_code=400, detail="Vui lòng cung cấp 'model' hoặc 'mode' cần chuyển.")
+
+    base_model, ft_model, current_mode, _ = _get_env_model_config()
+    target_mode = req_mode or current_mode
+    target_model = req_model or (ft_model if target_mode == "finetuned" else base_model)
+    if not target_model:
+        raise HTTPException(status_code=400, detail="Chưa cấu hình FINETUNED_GENERATION_MODEL để chuyển sang chế độ finetuned.")
+
+    ol = check_ollama_status(force=True)
+    tags = ol.get("models") or []
+    if not ol.get("available") or not _model_in_tags(target_model, tags):
+        raise HTTPException(
+            status_code=503,
+            detail=f"Model '{target_model}' hiện không khả dụng trên Ollama ({OLLAMA_BASE_URL}).",
+        )
+
+    os.environ["ACTIVE_MODEL_MODE"] = target_mode
+    if req_model:
+        if target_mode == "finetuned":
+            os.environ["FINETUNED_GENERATION_MODEL"] = target_model
+        else:
+            os.environ["GENERATION_MODEL"] = target_model
+
+    CHAT_RESPONSE_CACHE.clear()
+    check_ollama_status(force=True)
+    new_base, new_ft, new_mode, _ = _get_env_model_config()
+    active_model = new_ft if (new_mode == "finetuned" and new_ft) else new_base
+    return {
+        "ok": True,
+        "activeMode": new_mode,
+        "activeModel": active_model,
+        "baseModel": new_base,
+        "finetunedModel": new_ft,
+    }
+
+
+@app.get("/api/ai/metrics")
+def api_ai_metrics(hours: int = 24, _admin: str = Depends(require_admin)):
+    window_hours = max(1, min(int(hours or 24), 720))
+    return {
+        "ok": True,
+        "windowHours": window_hours,
+        "metrics": get_ai_metrics(hours=window_hours),
+    }
+
+
+@app.post("/api/admin/rag-sync-raw")
+def api_admin_rag_sync_raw(_admin: str = Depends(require_admin)):
+    return {"ok": True, **sync_raw_markdown_documents()}
+
+
+@app.post("/api/admin/rag-hnsw-index")
+def api_admin_rag_hnsw_index(_admin: str = Depends(require_admin)):
+    return {"ok": True, **ensure_rag_hnsw_index()}
 
 
 # ==========================================================================

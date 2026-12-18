@@ -672,6 +672,108 @@
   /* --------------------------------------------------------------------------
      6. Render 2-Column CSKH Chat Workspace & Ollama Summary
      -------------------------------------------------------------------------- */
+  function appendChatInline(parent, text) {
+    const parts = String(text || '').split(/(\*\*(?:(?!\*\*).)+\*\*|\x60[^\x60]+\x60)/g);
+    for (const part of parts) {
+      if (!part) continue;
+      const bold = part.length > 4 && part.startsWith('**') && part.endsWith('**');
+      const code = part.length > 2 && part.charCodeAt(0) === 96 && part.charCodeAt(part.length - 1) === 96;
+      if (bold || code) {
+        const element = document.createElement(bold ? 'strong' : 'code');
+        element.textContent = bold ? part.slice(2, -2) : part.slice(1, -1);
+        parent.appendChild(element);
+      } else {
+        parent.appendChild(document.createTextNode(part));
+      }
+    }
+  }
+
+  function renderChatAnswer(bubble, text) {
+    const lines = String(text || '').split(/\r?\n/);
+    const columns = (line) => line.trim().replace(/^\||\|$/g, '').split('|').map((cell) => cell.trim());
+    let list = null;
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index];
+      const cells = columns(line);
+      const divider = columns(lines[index + 1] || '');
+      if (cells.length > 1 && divider.length === cells.length && divider.every((cell) => /^:?-{3,}:?$/.test(cell))) {
+        list = null;
+        const scroll = document.createElement('div');
+        scroll.className = 'cskh-table-scroll';
+        const table = document.createElement('table');
+        const header = table.createTHead().insertRow();
+        for (const label of cells) {
+          const cell = document.createElement('th');
+          cell.scope = 'col';
+          appendChatInline(cell, label);
+          header.appendChild(cell);
+        }
+        const body = table.createTBody();
+        index += 1;
+        while (index + 1 < lines.length && lines[index + 1].includes('|')) {
+          const row = columns(lines[index + 1]);
+          if (row.length !== cells.length) break;
+          index += 1;
+          const tr = body.insertRow();
+          for (const value of row) appendChatInline(tr.insertCell(), value);
+        }
+        scroll.appendChild(table);
+        bubble.appendChild(scroll);
+        continue;
+      }
+
+      const item = line.match(/^\s*(?:([-*+•])|(\d+)[.)])\s+(.+)$/);
+      if (item) {
+        const type = item[2] ? 'OL' : 'UL';
+        if (list?.tagName !== type) {
+          list = document.createElement(type.toLowerCase());
+          if (item[2]) list.start = Number(item[2]);
+          bubble.appendChild(list);
+        }
+        const entry = document.createElement('li');
+        appendChatInline(entry, item[3]);
+        list.appendChild(entry);
+        continue;
+      }
+
+      list = null;
+      if (!line.trim()) {
+        bubble.appendChild(document.createElement('br'));
+      } else {
+        const block = document.createElement('div');
+        appendChatInline(block, line);
+        bubble.appendChild(block);
+      }
+    }
+  }
+
+  function dedupeSources(sources) {
+    if (!Array.isArray(sources)) return [];
+    const deduped = [];
+    const indexByKey = new Map();
+    for (const s of sources) {
+      if (!s || typeof s !== 'object') continue;
+      const rawName = String(s.file_name || '').replace(/\s+/g, ' ').trim();
+      if (!rawName) continue;
+      const canonicalDoc = rawName.toLowerCase().replace(/^service_plans\s*\(sql\)\s*[·•\-|:]\s*/, '');
+      const pageKey = s.source_page == null ? '' : String(s.source_page).trim().toLowerCase();
+      const key = `${canonicalDoc || rawName.toLowerCase()}#p${pageKey}`;
+      const normalized = { ...s, file_name: rawName };
+      if (!indexByKey.has(key)) {
+        indexByKey.set(key, deduped.length);
+        deduped.push(normalized);
+      } else {
+        const idx = indexByKey.get(key);
+        const existingIsSql = String(deduped[idx].file_name || '').toLowerCase().startsWith('service_plans (sql)');
+        const incomingIsSql = rawName.toLowerCase().startsWith('service_plans (sql)');
+        if (incomingIsSql && !existingIsSql) {
+          deduped[idx] = normalized;
+        }
+      }
+    }
+    return deduped;
+  }
+
   function renderSelectedChatThread(session) {
     if (!chatThreadMessages || !chatActiveTitle || !chatActiveMeta || !summarizeChatBtn) return;
 
@@ -716,16 +818,21 @@
 
       const bubble = document.createElement('div');
       bubble.className = 'cskh-msg__bubble';
-      bubble.textContent = msg.content || '';
+      if (isUser) {
+        bubble.textContent = msg.content || '';
+      } else {
+        renderChatAnswer(bubble, msg.content || '');
+      }
       item.appendChild(bubble);
 
-      if (!isUser && Array.isArray(msg.citedSources) && msg.citedSources.length > 0) {
+      const uniqueSources = !isUser ? dedupeSources(msg.citedSources) : [];
+      if (uniqueSources.length > 0) {
         const srcRow = document.createElement('div');
         srcRow.className = 'cskh-msg__sources';
-        msg.citedSources.forEach((s) => {
+        uniqueSources.forEach((s) => {
           const chip = document.createElement('span');
           chip.className = 'cskh-source-chip';
-          const pg = s.source_page == null ? '' : ` · Tr.${s.source_page}`;
+          const pg = s.source_page == null || String(s.source_page).trim() === '' ? '' : ` · Tr.${s.source_page}`;
           chip.textContent = `${s.file_name}${pg}`;
           srcRow.appendChild(chip);
         });
@@ -800,7 +907,7 @@
       const preview = document.createElement('p');
       preview.className = 'cskh-session-item__preview';
       preview.textContent = lastMsg
-        ? `${lastMsg.role === 'user' ? 'Khách: ' : 'AI: '}${lastMsg.content}`
+        ? `${lastMsg.role === 'user' ? 'Khách: ' : 'AI: '}${String(lastMsg.content || '').replace(/\*\*(.+?)\*\*/g, '$1')}`
         : 'Chưa có nội dung';
 
       const badges = document.createElement('div');
@@ -906,7 +1013,7 @@
       const tdPrice = document.createElement('td');
       tdPrice.style.fontFamily = 'var(--font-mono)';
       tdPrice.style.fontWeight = '700';
-      tdPrice.textContent = `${numFmt.format(p.price_vnd)} ₫`;
+      tdPrice.textContent = p.price_vnd != null ? `${numFmt.format(p.price_vnd)} ₫` : 'Liên hệ báo giá';
 
       const tdSpec = document.createElement('td');
       const specParts = [];

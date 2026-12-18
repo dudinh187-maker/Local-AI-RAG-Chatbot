@@ -3,17 +3,30 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from services.db_runtime import (  # noqa: E402
-    SIMILARITY_THRESHOLD,
-    TOP_K,
-    _cosine_similarity,
-    create_embedding,
-    create_embeddings_batch,
-    extract_uploaded_pages,
-    generate_rag_answer,
-    split_pages_into_chunks,
-)
-from rag.scope_guard import check_scope, OUT_OF_SCOPE_MESSAGE  # noqa: E402
+try:
+    from backend.services.db_runtime import (  # noqa: E402
+        SIMILARITY_THRESHOLD,
+        TOP_K,
+        _cosine_similarity,
+        create_embedding,
+        create_embeddings_batch,
+        extract_uploaded_pages,
+        generate_rag_answer,
+        split_pages_into_chunks,
+    )
+    from backend.rag.scope_guard import check_scope, OUT_OF_SCOPE_MESSAGE  # noqa: E402
+except ImportError:
+    from services.db_runtime import (  # noqa: E402
+        SIMILARITY_THRESHOLD,
+        TOP_K,
+        _cosine_similarity,
+        create_embedding,
+        create_embeddings_batch,
+        extract_uploaded_pages,
+        generate_rag_answer,
+        split_pages_into_chunks,
+    )
+    from rag.scope_guard import check_scope, OUT_OF_SCOPE_MESSAGE  # noqa: E402
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 TEST_DOC_PATH = PROJECT_ROOT / "02_Data" / "raw" / "t_i_li_u_chu_n_h_a_rag_d_ch_v_cloud_gcn.md"

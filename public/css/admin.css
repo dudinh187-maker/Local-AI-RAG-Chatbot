@@ -1097,6 +1097,40 @@ main:focus {
   font-size: 0.9rem;
   line-height: 1.55;
   white-space: pre-line;
+  overflow-wrap: break-word;
+}
+
+.cskh-msg__bubble > :is(ul, ol) {
+  margin: 0.3rem 0;
+  padding-inline-start: 1.35rem;
+}
+
+.cskh-msg__bubble strong {
+  font-weight: 700;
+}
+
+.cskh-msg__bubble code {
+  font-family: var(--font-mono);
+  font-size: 0.84em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background-color: rgba(15, 23, 42, 0.08);
+}
+
+.cskh-table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.cskh-table-scroll table {
+  border-collapse: collapse;
+  margin-block: 0.4rem;
+}
+
+.cskh-table-scroll :is(th, td) {
+  padding: 0.3rem 0.5rem;
+  border: 1px solid currentColor;
+  text-align: start;
 }
 
 .cskh-msg--user .cskh-msg__bubble {

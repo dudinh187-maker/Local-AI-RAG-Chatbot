@@ -35,10 +35,10 @@ Cloud GPU tích hợp card đồ họa chuyên dụng hiệu năng cao, tối ư
 
 ---
 
-# Dịch vụ CDN & Streaming tại GCN
+# Dịch vụ CDN & Streaming tại 168winwin
 
 ## Tổng quan và Báo giá dịch vụ CDN & Streaming
-Mạng phân phối nội dung (CDN) của GCN giúp đưa website, hình ảnh, video tới người dùng từ điểm máy chủ gần nhất, giảm độ trễ, giảm tải cho máy chủ gốc và chịu được lưu lượng truy cập đột biến.
+Mạng phân phối nội dung (CDN) của 168winwin giúp đưa website, hình ảnh, video tới người dùng từ điểm máy chủ gần nhất, giảm độ trễ, giảm tải cho máy chủ gốc và chịu được lưu lượng truy cập đột biến.
 - **Giải pháp Streaming:** Hỗ trợ livestream và video theo yêu cầu (VOD) cho các lĩnh vực truyền hình, giáo dục, sự kiện trực tuyến và thương mại điện tử.
 - **Chính sách báo giá CDN & Streaming:** Tính cước linh hoạt theo dung lượng và băng thông sử dụng thực tế — khách hàng vui lòng liên hệ trực tiếp bộ phận kinh doanh để nhận báo giá phù hợp với quy mô sử dụng.
 
