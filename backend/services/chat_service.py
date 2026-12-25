@@ -8,6 +8,7 @@ import re
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Callable, Iterator
 
@@ -27,7 +28,7 @@ from backend.core.context_manager import (
 from backend.core.datacenter_info import build_datacenter_rag_source
 from backend.core.dialogue_manager import DialogueAction, decide_action, persist_dialogue_action
 from backend.core.domain_guard import DOMAIN_LOCK_REFUSAL, check_domain_lock
-from backend.core.fast_cache import CHAT_RESPONSE_CACHE, get_cached_ollama_tags
+from backend.core.fast_cache import CHAT_RESPONSE_CACHE, get_cached_ollama_tags, normalize_cache_query
 from backend.core.response_generator import (
     ModelUnavailableError,
     _get_env_model_config,
@@ -48,6 +49,7 @@ from backend.services.sql_service import (
     get_plans_by_category_or_names,
     parse_vietnamese_budget,
     strip_vietnamese_tones,
+    try_query_customer_contract_sql,
     try_query_service_plans_sql,
 )
 from backend.services.unmet_note_service import (
@@ -515,6 +517,7 @@ def process_chat_message(
         completion_tokens: int = 0,
         tokens_per_sec: float = 0.0,
         error_message: str | None = None,
+        phase_timings: dict | None = None,
     ) -> None:
         record_ai_log(
             session_id=session_id or None,
@@ -531,7 +534,18 @@ def process_chat_message(
             error_message=error_message,
             query=clean_msg,
             response_preview=reply_val,
+            phase_timings=phase_timings,
         )
+
+    phase_timings: dict[str, int] = {
+        "nlu_ms": 0,
+        "sql_ms": 0,
+        "embed_ms": 0,
+        "retrieval_ms": 0,
+        "llm_ttfb_ms": 0,
+        "llm_gen_ms": 0,
+        "validator_ms": 0,
+    }
 
     # 0b. Ultra-fast pre-DB hard domain guard for obvious off-topic / token-abuse queries
     pre_allowed, pre_reason = check_domain_lock(clean_msg)
@@ -588,6 +602,7 @@ def process_chat_message(
         logger.debug("ensure_schema_extensions skipped (%s)", type(exc).__name__)
 
     # 1. M1 Load isolated session context & run State Machine + Hybrid NLU
+    nlu_t0 = time.perf_counter()
     ctx = load_context(session_token)
     pre_active_service = ctx.active_service
     pre_preferred_location = ctx.preferred_location
@@ -603,8 +618,18 @@ def process_chat_message(
         pending_resolution=pending_resolution,
         active_service=ctx.active_service,
     )
+    raw_nlu_fb = (os.getenv("NLU_LLM_FALLBACK_ENABLED") or "").strip().lower()
+    hw_profile = (os.getenv("HARDWARE_PROFILE") or "").strip().lower()
+    if raw_nlu_fb:
+        nlu_llm_enabled = raw_nlu_fb in ("1", "true", "yes", "on")
+    elif hw_profile == "laptop_4gb":
+        nlu_llm_enabled = False
+    else:
+        nlu_llm_enabled = True
+
     should_try_llm_nlu = (
-        pending_resolution is None
+        nlu_llm_enabled
+        and pending_resolution is None
         and probed_models is not None
         and getattr(requests.post, "__module__", "") == "requests.api"
         and not (
@@ -638,6 +663,7 @@ def process_chat_message(
         use_llm=(probed_models is not None and getattr(requests.post, "__module__", "") == "requests.api"),
         async_llm=True,
     )
+    phase_timings["nlu_ms"] = int(round((time.perf_counter() - nlu_t0) * 1000))
 
     # 3. M2 Dialogue Manager action decision & hard domain lock
     decision = decide_action(
@@ -711,6 +737,70 @@ def process_chat_message(
                     "replaced": False,
                     "violations": [],
                     "fallbackCategory": "out_of_scope",
+                },
+                "contextSummary": _build_context_summary(ctx),
+                "nlu": {
+                    "intent": nlu_intent.model_dump(),
+                    "entities": nlu_entities.model_dump(),
+                },
+            }
+
+    # 3a. Fast-path Customer Contract Lookup (BEFORE ticket capture so phone+contract_code isn't hijacked)
+    if not is_security_block:
+        sql_c_t0 = time.perf_counter()
+        contract_res = try_query_customer_contract_sql(clean_msg)
+        if contract_res.get("matched"):
+            phase_timings["sql_ms"] = int(round((time.perf_counter() - sql_c_t0) * 1000))
+            contract_answer = str(contract_res.get("answer") or "")
+            contract_intent = str(contract_res.get("intentType") or "CONTRACT_LOOKUP")
+            contract_sources = dedupe_citations(list(contract_res.get("sources") or []))
+            ms = elapsed_ms()
+            ts = now_iso()
+            rec_sid = record_chat_exchange(
+                session_token=ctx.session_token,
+                user_message=clean_msg,
+                assistant_reply=contract_answer,
+                intent_type=contract_intent,
+                cited_sources=contract_sources,
+                latency_ms=ms,
+            )
+            update_assistant_turn_context(ctx, contract_answer, sql_plans=None)
+            _emit_ai_log(
+                session_id=rec_sid or ctx.session_id,
+                model_name=pre_resolution.used_model,
+                model_mode_val=pre_resolution.model_mode,
+                retrieval_mode_val="sql-contract",
+                intent_type_val=contract_intent,
+                latency_val=ms,
+                reply_val=contract_answer,
+                phase_timings=phase_timings,
+            )
+            return {
+                "ok": True,
+                "status": "success",
+                "reply": contract_answer,
+                "answer": contract_answer,
+                "intentType": contract_intent,
+                "retrievalMode": "sql-contract",
+                "sources": contract_sources,
+                "latencyMs": ms,
+                "phaseTimings": dict(phase_timings),
+                "timestamp": ts,
+                "action": DialogueAction.QUERY_DATABASE.value,
+                "actionStatus": {"persisted": False, "contractLookup": True},
+                "modelInfo": {
+                    "requestedModel": pre_resolution.requested_model,
+                    "usedModel": pre_resolution.used_model,
+                    "modelMode": pre_resolution.model_mode,
+                    "fallbackUsed": pre_resolution.fallback_used,
+                    "warning": pre_resolution.warning,
+                    "generationMethod": "deterministic",
+                },
+                "validation": {
+                    "passed": True,
+                    "replaced": False,
+                    "violations": [],
+                    "fallbackCategory": None,
                 },
                 "contextSummary": _build_context_summary(ctx),
                 "nlu": {
@@ -819,7 +909,7 @@ def process_chat_message(
     )
     chat_cache_key = ""
     if cacheable:
-        norm_cache_q = strip_vietnamese_tones(clean_msg).strip()
+        norm_cache_q = normalize_cache_query(clean_msg)
         chat_cache_key = (
             f"chat:{norm_cache_q}|{pre_resolution.used_model}|{pre_resolution.model_mode}"
             f"|{id(get_connection)}|{id(requests.post)}|{id(retrieve)}"
@@ -874,53 +964,89 @@ def process_chat_message(
                 },
             }
 
-    # 4. Conditional SQL & RAG retrieval + Layer 3 Episodic Memory
+    # 4. Conditional SQL & RAG retrieval (parallelized when both are needed) + Layer 3 Episodic Memory
     sql_plans: list[dict] = []
     sql_sources: list[dict] = []
     sql_matched = False
-    if decision.needs_sql:
+    rag_sources: list[dict] = []
+
+    def _run_sql_step() -> tuple[bool, list[dict], list[dict], int]:
+        t0 = time.perf_counter()
+        matched_local = False
+        plans_local: list[dict] = []
+        sources_local: list[dict] = []
         try:
             sql_res = try_query_service_plans_sql(clean_msg, effective_query=effective_query)
             if sql_res.get("matched"):
-                sql_matched = True
-                sql_plans = list(sql_res.get("plans") or [])
-                if not sql_plans and sql_res.get("cheapestPlan"):
-                    sql_plans = [sql_res["cheapestPlan"]]
-                sql_sources = list(sql_res.get("sources") or [])
+                matched_local = True
+                plans_local = list(sql_res.get("plans") or [])
+                if not plans_local and sql_res.get("cheapestPlan"):
+                    plans_local = [sql_res["cheapestPlan"]]
+                sources_local = list(sql_res.get("sources") or [])
             else:
-                sql_plans, sql_sources = _fallback_sql_plans_for_decision(decision, ctx)
-                sql_matched = bool(sql_plans)
+                plans_local, sources_local = _fallback_sql_plans_for_decision(decision, ctx)
+                matched_local = bool(plans_local)
         except Exception as exc:
             logger.warning("SQL service_plans query failed (%s)", type(exc).__name__)
+        return matched_local, plans_local, sources_local, int(round((time.perf_counter() - t0) * 1000))
 
-        if sql_plans and ctx.rejected_plans and decision.action == DialogueAction.CONSULT_SERVICE:
-            msg_norm = strip_vietnamese_tones(clean_msg).lower()
-            rej_set = {
-                strip_vietnamese_tones(r).lower()
-                for r in ctx.rejected_plans
-                if strip_vietnamese_tones(r).lower() not in msg_norm
-            }
-            filtered = [
-                p for p in sql_plans
-                if strip_vietnamese_tones(str(p.get("plan_name") or "")).lower() not in rej_set
-            ]
-            if filtered:
-                sql_plans = filtered
-
-    rag_sources: list[dict] = []
-    skip_rag_for_catalog = (
-        decision.action == DialogueAction.RETRIEVE_RAG
-        and decision.needs_sql
-        and len({p.get("service_category") for p in sql_plans if p.get("service_category")}) >= 2
-    )
-    should_run_rag = (decision.needs_rag or (decision.needs_sql and not sql_plans)) and not skip_rag_for_catalog
-    if should_run_rag:
+    def _run_rag_step() -> tuple[list[dict], int, int]:
+        t0 = time.perf_counter()
+        sources_local: list[dict] = []
+        emb_ms_local = 0
         try:
             rag_res = retrieve(effective_query, include_draft=False)
             if rag_res.get("status") == "success":
-                rag_sources = list(rag_res.get("sources") or [])
+                sources_local = list(rag_res.get("sources") or [])
+            if isinstance(rag_res.get("embed_ms"), (int, float)):
+                emb_ms_local = int(round(rag_res["embed_ms"]))
         except Exception as exc:
             logger.warning("RAG retrieval failed (%s)", type(exc).__name__)
+        return sources_local, emb_ms_local, int(round((time.perf_counter() - t0) * 1000))
+
+    can_parallel_sql_rag = (
+        bool(decision.needs_sql)
+        and bool(decision.needs_rag)
+        and not (
+            decision.action == DialogueAction.RETRIEVE_RAG
+            and decision.needs_sql
+        )
+    )
+    if can_parallel_sql_rag:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            sql_future = pool.submit(_run_sql_step)
+            rag_future = pool.submit(_run_rag_step)
+            sql_matched, sql_plans, sql_sources, phase_timings["sql_ms"] = sql_future.result()
+            rag_sources, phase_timings["embed_ms"], phase_timings["retrieval_ms"] = rag_future.result()
+        should_run_rag = True
+    else:
+        if decision.needs_sql:
+            sql_matched, sql_plans, sql_sources, phase_timings["sql_ms"] = _run_sql_step()
+
+        skip_rag_for_catalog = (
+            decision.action == DialogueAction.RETRIEVE_RAG
+            and decision.needs_sql
+            and len({p.get("service_category") for p in sql_plans if p.get("service_category")}) >= 2
+        )
+        should_run_rag = (decision.needs_rag or (decision.needs_sql and not sql_plans)) and not skip_rag_for_catalog
+        if should_run_rag:
+            rag_sources, phase_timings["embed_ms"], phase_timings["retrieval_ms"] = _run_rag_step()
+
+    if sql_plans and ctx.rejected_plans and decision.action == DialogueAction.CONSULT_SERVICE:
+        msg_norm = strip_vietnamese_tones(clean_msg).lower()
+        rej_set = {
+            strip_vietnamese_tones(r).lower()
+            for r in ctx.rejected_plans
+            if strip_vietnamese_tones(r).lower() not in msg_norm
+        }
+        filtered = [
+            p for p in sql_plans
+            if strip_vietnamese_tones(str(p.get("plan_name") or "")).lower() not in rej_set
+        ]
+        if filtered:
+            sql_plans = filtered
+
+    if should_run_rag:
 
         dc_src = build_datacenter_rag_source(
             effective_query,
@@ -951,7 +1077,29 @@ def process_chat_message(
 
     citations = dedupe_citations(sql_sources + rag_sources)
 
-    # 5. M3 Response Generator
+    # 5. M3 Response Generator (Hybrid Safe Streaming: buffer high-risk pricing/policy/complaint turns)
+    is_high_risk_turn = (
+        decision.action in (
+            DialogueAction.QUERY_DATABASE,
+            DialogueAction.COMPARE_SERVICES,
+            DialogueAction.HANDLE_COMPLAINT,
+        )
+        or (
+            decision.action != DialogueAction.CONSULT_SERVICE
+            and any(
+                it in (IntentType.PROMOTION, IntentType.CANCELLATION_REFUND)
+                for it in (nlu_intent.intents or [nlu_intent.primary_intent])
+            )
+        )
+    )
+    streamed_any_token = False
+
+    def _safe_on_token(delta: str) -> None:
+        nonlocal streamed_any_token
+        if on_token is not None and not is_high_risk_turn and delta:
+            streamed_any_token = True
+            on_token(delta)
+
     gen_out = generate_contextual_response(
         message=clean_msg,
         ctx=ctx,
@@ -965,10 +1113,14 @@ def process_chat_message(
         available_models=probed_models,
         ollama_reachable=(probed_models is not None),
         effective_query=effective_query,
-        on_token=on_token,
+        on_token=_safe_on_token if (on_token is not None and not is_high_risk_turn) else None,
     )
 
+    phase_timings["llm_ttfb_ms"] = int(getattr(gen_out, "ttfb_ms", 0) or 0)
+    phase_timings["llm_gen_ms"] = int(getattr(gen_out, "gen_ms", 0) or 0)
+
     # 6. M4 Response Validator
+    val_t0 = time.perf_counter()
     validation = validate_response(
         user_message=clean_msg,
         draft_answer=gen_out.answer,
@@ -977,6 +1129,7 @@ def process_chat_message(
         sql_plans=sql_plans,
         rag_sources=rag_sources,
     )
+    phase_timings["validator_ms"] = int(round((time.perf_counter() - val_t0) * 1000))
     final_answer = validation.final_answer
 
     # 7. Persist exchange & update assistant turn context
@@ -1012,6 +1165,7 @@ def process_chat_message(
         completion_tokens=gen_out.completion_tokens,
         tokens_per_sec=gen_out.tokens_per_sec,
         error_message=gen_out.error_message,
+        phase_timings=phase_timings,
     )
 
     action_status_payload = (
@@ -1062,6 +1216,7 @@ def process_chat_message(
         "retrievalMode": retrieval_mode,
         "sources": citations,
         "latencyMs": ms,
+        "phaseTimings": dict(phase_timings),
         "timestamp": ts,
         "action": decision.action.value,
         "actionStatus": action_status_payload,
@@ -1094,26 +1249,43 @@ def process_chat_message_stream(
             ev_queue.put({"event": "token", "data": {"delta": delta}})
 
     def _worker() -> None:
+        streamed_flag = {"sent": False}
+
+        def _tracking_emit(delta: str) -> None:
+            if delta:
+                streamed_flag["sent"] = True
+                _emit_token(delta)
+
         try:
             rag_response = process_chat_message(
                 session_token,
                 message,
                 model=model,
                 model_mode=model_mode,
-                on_token=_emit_token,
+                on_token=_tracking_emit,
             )
+            final_reply = rag_response.get("reply") or rag_response.get("answer") or ""
+            validation_obj = rag_response.get("validation") or {}
+            if streamed_flag["sent"] and isinstance(validation_obj, dict) and validation_obj.get("replaced"):
+                ev_queue.put(
+                    {
+                        "event": "replace",
+                        "data": {"reply": final_reply, "replaced": True},
+                    }
+                )
             payload = {
                 "ok": True,
-                "reply": rag_response.get("reply") or rag_response.get("answer") or "",
+                "reply": final_reply,
                 "intentType": rag_response.get("intentType"),
                 "retrievalMode": rag_response.get("retrievalMode"),
                 "sources": rag_response.get("sources") or [],
                 "latencyMs": rag_response.get("latencyMs"),
+                "phaseTimings": rag_response.get("phaseTimings") or {},
                 "timestamp": rag_response.get("timestamp") or now_iso(),
                 "action": rag_response.get("action"),
                 "actionStatus": rag_response.get("actionStatus"),
                 "modelInfo": rag_response.get("modelInfo"),
-                "validation": rag_response.get("validation"),
+                "validation": validation_obj,
                 "contextSummary": rag_response.get("contextSummary"),
             }
             ev_queue.put({"event": "done", "data": payload})

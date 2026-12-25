@@ -24,7 +24,7 @@ from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 from backend.core.datacenter_info import DATACENTER_NODES, sync_datacenter_rag_document
-from backend.core.fast_cache import CHAT_RESPONSE_CACHE
+from backend.core.fast_cache import CHAT_RESPONSE_CACHE, invalidate_knowledge_caches
 from backend.core.response_generator import ModelUnavailableError, _get_env_model_config, _model_in_tags
 from backend.database.connection import (
     ensure_local_postgresql_started,
@@ -924,6 +924,7 @@ async def api_update_rag_doc_status(
 
     if changed == 0:
         raise HTTPException(status_code=404, detail="Không tìm thấy tài liệu RAG.")
+    invalidate_knowledge_caches()
     return {"ok": True}
 
 
@@ -984,12 +985,14 @@ def api_delete_rag_document(doc_id: int, _admin: str = Depends(require_admin)):
 
     if changed == 0:
         raise HTTPException(status_code=404, detail="Không tìm thấy tài liệu cần xóa.")
+    invalidate_knowledge_caches()
     return {"ok": True}
 
 
 @app.post("/api/admin/rag-sync-vectors")
 def api_sync_vectors(_admin: str = Depends(require_admin)):
     result = sync_missing_embeddings()
+    invalidate_knowledge_caches()
     return {"ok": True, **result}
 
 

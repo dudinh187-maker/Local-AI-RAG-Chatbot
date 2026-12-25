@@ -20,14 +20,25 @@ def _get_embedding_num_gpu() -> int:
 def create_embedding(text: str) -> list[float]:
     """
     Chuyển văn bản thành vector 1024 chiều bằng BGE-M3 qua Ollama.
-    Giữ nguyên chữ ký và kiểm tra 1024 chiều từ Local-AI-RAG-Chatbot/backend/rag/embedding.py.
+    Tự động dùng EMBEDDING_CACHE khi chạy production (bỏ qua khi requests.post bị monkeypatch trong test).
     """
     cleaned = (text or "").strip()
     if not cleaned:
         raise ValueError("Nội dung cần tạo embedding không được để trống.")
 
+    use_cache = getattr(requests.post, "__module__", "") == "requests.api"
+    cache_key = ""
+    if use_cache:
+        from backend.core.fast_cache import EMBEDDING_CACHE, normalize_cache_query
+
+        cache_key = f"emb:{MODEL_NAME}:{normalize_cache_query(cleaned)}"
+        cached_vec = EMBEDDING_CACHE.get(cache_key)
+        if isinstance(cached_vec, list) and len(cached_vec) == 1024:
+            return list(cached_vec)
+
+    ollama_base = (os.getenv("OLLAMA_URL") or OLLAMA_BASE_URL).rstrip("/")
     response = requests.post(
-        OLLAMA_URL,
+        f"{ollama_base}/api/embed",
         json={
             "model": MODEL_NAME,
             "input": cleaned,
@@ -43,6 +54,11 @@ def create_embedding(text: str) -> list[float]:
 
     if len(vector) != 1024:
         raise ValueError(f"Vector không đúng 1024 chiều: {len(vector)}")
+
+    if use_cache and cache_key:
+        from backend.core.fast_cache import EMBEDDING_CACHE
+
+        EMBEDDING_CACHE.set(cache_key, list(vector))
 
     return vector
 

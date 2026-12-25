@@ -375,6 +375,10 @@ def _check_catalog_specs(draft_answer: str, sql_plans: list[dict]) -> bool:
     current_plan: dict | None = None
     for seg in segments:
         norm_seg = strip_vietnamese_tones(_strip_invisible_unicode(seg)).lower()
+        # Skip multi-plan tier range descriptions (e.g., "SSD Cloud VPS A – B", "C – F")
+        if re.search(r"\b[a-f]\s*[-–]\s*[a-f]\b", norm_seg):
+            current_plan = None
+            continue
         hits = _find_plan_mentions_in_segment(norm_seg, catalog_entries)
         if not hits:
             if (

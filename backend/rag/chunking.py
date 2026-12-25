@@ -110,21 +110,40 @@ def _split_markdown_section(
     md_chunks: list[dict] = []
     for header, sec_lines in sections:
         prefix = f"{header}\n" if header else ""
+        # Group contiguous Markdown table rows (`| ... |`) as atomic blocks so tables aren't split mid-row
+        blocks: list[list[str]] = []
+        i = 0
+        while i < len(sec_lines):
+            if sec_lines[i].startswith("|"):
+                tbl: list[str] = []
+                while i < len(sec_lines) and sec_lines[i].startswith("|"):
+                    tbl.append(sec_lines[i])
+                    i += 1
+                blocks.append(tbl)
+            else:
+                blocks.append([sec_lines[i]])
+                i += 1
+
         current_lines: list[str] = []
         current_len = len(prefix)
 
-        for line in sec_lines:
-            line_len = len(line) + 1
-            if current_lines and (current_len + line_len > max_chars):
+        for block in blocks:
+            block_len = sum(len(x) + 1 for x in block)
+            if current_lines and (current_len + block_len > max_chars):
                 text_out = f"{prefix}" + "\n".join(current_lines)
                 if len(text_out) >= 15:
                     md_chunks.append({"page": page_num, "text": text_out})
-                carry = current_lines[-overlap_lines:] if overlap_lines > 0 else []
+                # Avoid carrying broken table rows as overlap
+                carry = (
+                    current_lines[-overlap_lines:]
+                    if overlap_lines > 0 and not current_lines[-1].startswith("|")
+                    else []
+                )
                 current_lines = list(carry)
                 current_len = len(prefix) + sum(len(x) + 1 for x in current_lines)
 
-            current_lines.append(line)
-            current_len += line_len
+            current_lines.extend(block)
+            current_len += block_len
 
         if current_lines:
             text_out = f"{prefix}" + "\n".join(current_lines)

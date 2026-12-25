@@ -121,7 +121,33 @@ def _detect_category(norm_str: str) -> str | None:
     return None
 
 
-_SERVICE_CATEGORIES = ("CLOUD_SERVER", "CLOUD_VPS", "EMAIL_SERVER", "COLOCATION")
+_SERVICE_CATEGORIES = (
+    "CLOUD_SERVER",
+    "CLOUD_VPS",
+    "EMAIL_SERVER",
+    "COLOCATION",
+    "CLOUD_GPU",
+    "GPU_SERVER",
+    "DEDICATED_SERVER",
+    "CLOUD_STORAGE",
+    "CLOUD_BACKUP",
+)
+
+
+def _detect_extended_category(norm_str: str) -> str | None:
+    if re.search(r"\bgpu\s*server\b", norm_str):
+        return "GPU_SERVER"
+    if re.search(r"\b(?:cloud\s*gpu|vps\s*gpu|thue\s+gpu|gpu)\b", norm_str):
+        return "CLOUD_GPU"
+    if re.search(r"\b(?:dedicated\s*server|may\s+chu\s+vat\s+ly)\b", norm_str):
+        return "DEDICATED_SERVER"
+    if re.search(r"\bcloud\s*storage\b", norm_str):
+        return "CLOUD_STORAGE"
+    if re.search(r"\bcloud\s*backup\b", norm_str):
+        return "CLOUD_BACKUP"
+    if re.search(r"\b(?:vps\s*global|cloud\s*vps\s*global|(?:cloud\s*vps|vps|may\s+chu\s+ao)\s+(?:o\s+|tai\s+|ben\s+|dat\s+tai\s+|khu\s+vuc\s+)?(?:singapore|sing|quoc\s*te))\b", norm_str):
+        return "CLOUD_VPS"
+    return None
 
 
 def _normalize_category(category: str | None) -> str | None:
@@ -133,7 +159,10 @@ def _normalize_category(category: str | None) -> str | None:
     upper = raw.upper().replace(" ", "_")
     if upper in _SERVICE_CATEGORIES:
         return upper
-    return _detect_category(strip_vietnamese_tones(raw))
+    norm = strip_vietnamese_tones(raw)
+    if _is_rag_only_service_query(norm):
+        return None
+    return _detect_category(norm)
 
 
 def _serialize_plan_row(row: dict) -> dict:
@@ -220,17 +249,12 @@ def get_plans_by_category_or_names(
     if not norm_cat and not target_names:
         return []
 
-    with get_connection() as conn:
-        with conn.cursor(row_factory=dict_row) as cur:
-            if norm_cat and not target_names:
-                cur.execute(
-                    "SELECT * FROM service_plans WHERE service_category = %s ORDER BY price_vnd ASC;",
-                    (norm_cat,),
-                )
-                return [_serialize_plan_row(r) for r in cur.fetchall()]
-
-            cur.execute("SELECT * FROM service_plans ORDER BY price_vnd ASC;")
-            all_rows = cur.fetchall()
+    all_rows = sorted(
+        get_all_service_plans(),
+        key=lambda r: (r.get("price_vnd") is None, r.get("price_vnd") or 0),
+    )
+    if norm_cat and not target_names:
+        return [dict(r) for r in all_rows if r["service_category"] == norm_cat]
 
     matched: list[dict] = []
     for row in all_rows:
@@ -240,277 +264,290 @@ def get_plans_by_category_or_names(
         p_code_space = p_code.replace("_", " ")
         name_hit = p_name in target_names or p_code in target_names or p_code_space in target_names
         if cat_hit or name_hit:
-            matched.append(_serialize_plan_row(row))
+            matched.append(dict(row))
     return matched
 
 
 def try_query_service_plans_sql(question: str, effective_query: str | None = None) -> dict:
     """
-    Thực thi Parameterized SQL trên bảng service_plans đáp ứng US-01.
-    Trả về {"matched": False} nếu câu hỏi là kiến thức kỹ thuật/chính sách cần chuyển cho RAG Python.
+    Thực thi truy vấn gói dịch vụ trên service_plans (tận dụng SQL_PLANS_CACHE < 5ms).
+    Hỗ trợ đủ 9 nhóm dịch vụ khi DB có dữ liệu; tự động nhường RAG nếu DB ở bộ 20 gói cơ bản.
     """
     effective = effective_query or question
     norm = strip_vietnamese_tones(question)
     context_norm = strip_vietnamese_tones(effective)
 
-    with get_connection() as conn:
-        with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute("SELECT * FROM service_plans ORDER BY price_vnd ASC;")
-            all_plans = cur.fetchall()
+    all_plans = sorted(
+        get_all_service_plans(),
+        key=lambda r: (r.get("price_vnd") is None, r.get("price_vnd") or 0),
+    )
 
-            # A. Tra cứu tên gói hoặc mã gói cụ thể (hỗ trợ 1 hoặc nhiều gói để so sánh)
-            def find_plans(target_str: str) -> list[dict]:
-                found = []
-                for p in all_plans:
-                    p_norm = strip_vietnamese_tones(p["plan_name"])
-                    code_space = strip_vietnamese_tones(p["plan_code"]).replace("_", " ")
-                    code_raw = strip_vietnamese_tones(p["plan_code"])
-                    if (
-                        _has_whole_phrase(target_str, p_norm)
-                        or (len(code_space) >= 4 and _has_whole_phrase(target_str, code_space))
-                        or (len(code_raw) >= 4 and _has_whole_phrase(target_str, code_raw))
-                    ):
-                        found.append(p)
-                return found
-
-            matched_plans = find_plans(norm) or (find_plans(context_norm) if context_norm != norm else [])
-            if matched_plans:
-                pages = sorted({p["source_page"] for p in matched_plans})
-                header = (
-                    "Thông tin các gói dịch vụ từ CSDL:"
-                    if len(matched_plans) > 1
-                    else f"Thông tin chi tiết gói {matched_plans[0]['plan_name']} từ CSDL:"
-                )
-                return {
-                    "matched": True,
-                    "intentType": "COMPARE_SERVICE" if len(matched_plans) > 1 else "SQL_PRICING",
-                    "planCount": len(matched_plans),
-                    "plans": [_serialize_plan_row(p) for p in matched_plans],
-                    "answer": f"{header}\n" + "\n".join(format_plan_line(p) for p in matched_plans),
-                    "sources": [
-                        {
-                            "file_name": "service_plans (SQL) · bang_gia_cloud_vps.pdf",
-                            "source_page": pg,
-                            "similarity": 1.0,
-                        }
-                        for pg in pages
-                    ],
-                }
-
-            # A2. Các dịch vụ mở rộng nằm trên kho tri thức RAG (Cloud GPU, VPS Global/Singapore, CDN, Dedicated, Storage, Backup)
-            # không nằm trong bảng SQL 20 gói -> nhường cho RAG thay vì lọc nhầm sang gói nội địa/non-GPU.
-            if _is_rag_only_service_query(norm) or (
-                _detect_category(norm) is None and _is_rag_only_service_query(context_norm)
+    # A. Tra cứu tên gói hoặc mã gói cụ thể (hỗ trợ 1 hoặc nhiều gói để so sánh)
+    def find_plans(target_str: str) -> list[dict]:
+        found = []
+        for p in all_plans:
+            p_norm = strip_vietnamese_tones(p["plan_name"])
+            code_space = strip_vietnamese_tones(p["plan_code"]).replace("_", " ")
+            code_raw = strip_vietnamese_tones(p["plan_code"])
+            if (
+                _has_whole_phrase(target_str, p_norm)
+                or (len(code_space) >= 4 and _has_whole_phrase(target_str, code_space))
+                or (len(code_raw) >= 4 and _has_whole_phrase(target_str, code_raw))
             ):
-                return {"matched": False}
+                found.append(p)
+        return found
 
-            # B. Tra cứu băng thông Colocation (VD: "Colocation 300Mbps")
-            mbps_match = re.search(r"(\d+)\s*mbps", norm)
-            if mbps_match and any(k in context_norm for k in ("colo", "cho dat", "rack")):
-                bw = f"{mbps_match.group(1)}mbps"
-                bw_matches = [
-                    p
-                    for p in all_plans
-                    if p["service_category"] == "COLOCATION"
-                    and f"trongnuoc{bw}"
-                    in re.sub(r"\s+", "", strip_vietnamese_tones(p.get("service_details") or ""))
-                ]
-                if bw_matches:
-                    pages = sorted({p["source_page"] for p in bw_matches})
-                    return {
-                        "matched": True,
-                        "intentType": "SQL_PRICING",
-                        "planCount": len(bw_matches),
-                        "plans": [_serialize_plan_row(p) for p in bw_matches],
-                        "answer": f"Kết quả tra cứu gói Chỗ đặt máy chủ (Colocation {mbps_match.group(1)}Mbps):\n"
-                        + "\n".join(format_plan_line(p) for p in bw_matches),
-                        "sources": [
-                            {
-                                "file_name": "service_plans (SQL) · bang_gia_cloud_vps.pdf",
-                                "source_page": pg,
-                                "similarity": 0.98,
-                            }
-                            for pg in pages
-                        ],
-                    }
-
-            # C. Tư vấn cấu hình theo tải người dùng đồng thời (Test #13)
-            user_load = re.search(r"(\d+)\s*(?:nguoi\s*dung|user|ccu|truy\s*cap\s*cung\s*luc)", norm)
-            if user_load:
-                users = int(user_load.group(1))
-                if users >= 800:
-                    min_cpu, max_cpu = 12, 32
-                elif users >= 300:
-                    min_cpu, max_cpu = 10, 12
-                elif users >= 100:
-                    min_cpu, max_cpu = 6, 8
-                else:
-                    min_cpu, max_cpu = 2, 6
-
-                cur.execute(
-                    """
-                    SELECT * FROM service_plans
-                    WHERE vcpu >= %s AND vcpu <= %s
-                    ORDER BY price_vnd ASC
-                    LIMIT 3;
-                    """,
-                    (min_cpu, max_cpu),
-                )
-                rec_rows = cur.fetchall()
-                if rec_rows:
-                    return {
-                        "matched": True,
-                        "intentType": "SQL_SIZING",
-                        "planCount": len(rec_rows),
-                        "plans": [_serialize_plan_row(p) for p in rec_rows],
-                        "answer": (
-                            f"Với tải khoảng {format_vnd(users)} người dùng đồng thời, các gói cấu hình "
-                            f"{min_cpu}–{max_cpu} vCPU phù hợp trong CSDL:\n"
-                            + "\n".join(format_plan_line(p) for p in rec_rows)
-                        ),
-                        "sources": [
-                            {
-                                "file_name": "service_plans (SQL) · bang_gia_cloud_vps.pdf",
-                                "source_page": rec_rows[0]["source_page"],
-                                "similarity": 0.95,
-                            }
-                        ],
-                    }
-
-            category = _detect_category(norm)
-            effective_category = category or (_detect_category(context_norm) if context_norm != norm else None)
-
-            # D. Tra cứu theo số nhân vCPU hoặc dung lượng RAM
-            cpu_match = re.search(r"(\d+)\s*(?:cores?|vcpu|nhan\s*cpu)", norm)
-            ram_match = re.search(r"(\d+(?:[.,]\d+)?)\s*gb\s*ram", norm)
-            if cpu_match or ram_match:
-                cores = int(cpu_match.group(1)) if cpu_match else None
-                ram_gb = float(ram_match.group(1).replace(",", ".")) if ram_match else None
-                filtered = [
-                    p
-                    for p in all_plans
-                    if (not effective_category or p["service_category"] == effective_category)
-                    and (cores is None or p.get("vcpu") == cores)
-                    and (ram_gb is None or float(p.get("ram_base_gb") or 0) >= ram_gb)
-                ]
-                if filtered:
-                    return {
-                        "matched": True,
-                        "intentType": "SQL_PRICING",
-                        "planCount": len(filtered),
-                        "plans": [_serialize_plan_row(p) for p in filtered],
-                        "answer": "Các gói máy chủ khớp cấu hình trong CSDL:\n"
-                        + "\n".join(format_plan_line(p) for p in filtered[:6]),
-                        "sources": [
-                            {
-                                "file_name": "service_plans (SQL) · bang_gia_cloud_vps.pdf",
-                                "source_page": filtered[0]["source_page"],
-                                "similarity": 0.98,
-                            }
-                        ],
-                    }
-
-            # E. Lọc gói dịch vụ theo trần ngân sách (US-01)
-            budget = parse_vietnamese_budget(question)
-            has_price_cue = budget is not None or bool(
-                re.search(r"\b(gia|bang\s*gia|bao\s*nhieu(?:\s*tien)?|duoi|re\s*nhat|cac\s*goi|chi\s*phi|muc\s*gia)\b", norm)
-            )
-            if budget is not None:
-                target_cat = effective_category
-                if target_cat:
-                    cur.execute(
-                        """
-                        SELECT * FROM service_plans
-                        WHERE service_category = %s AND price_vnd <= %s
-                        ORDER BY price_vnd ASC;
-                        """,
-                        (target_cat, budget),
-                    )
-                else:
-                    cur.execute(
-                        """
-                        SELECT * FROM service_plans
-                        WHERE price_vnd <= %s
-                        ORDER BY price_vnd ASC;
-                        """,
-                        (budget,),
-                    )
-                rows = cur.fetchall()
-                if not rows:
-                    cheapest = next(
-                        (
-                            p
-                            for p in all_plans
-                            if p.get("price_vnd") is not None and (not target_cat or p["service_category"] == target_cat)
-                        ),
-                        None,
-                    )
-                    extra = (
-                        f" Gói thấp nhất của nhóm này đang là {cheapest['plan_name']} "
-                        f"({format_vnd(cheapest['price_vnd'])} ₫/tháng)."
-                        if cheapest
-                        else ""
-                    )
-                    return {
-                        "matched": True,
-                        "intentType": "SQL_PRICING",
-                        "planCount": 0,
-                        "plans": [],
-                        "cheapestPlan": _serialize_plan_row(cheapest) if cheapest else None,
-                        "answer": f"Hiện tại không có gói {target_cat or 'dịch vụ'} nào dưới mức ngân sách {format_vnd(budget)} ₫/tháng.{extra}",
-                        "sources": [
-                            {
-                                "file_name": "service_plans (SQL) · bang_gia_cloud_vps.pdf",
-                                "source_page": cheapest["source_page"],
-                                "similarity": 0.9,
-                            }
-                        ]
-                        if cheapest
-                        else [],
-                    }
-
-                cat_label = target_cat.replace("_", " ") if target_cat else "dịch vụ"
-                return {
-                    "matched": True,
-                    "intentType": "SQL_PRICING",
-                    "planCount": len(rows),
-                    "plans": [_serialize_plan_row(p) for p in rows],
-                    "answer": f"Danh sách đầy đủ {len(rows)} gói {cat_label} thỏa mãn ngân sách dưới {format_vnd(budget)} ₫/tháng:\n"
-                    + "\n".join(format_plan_line(p) for p in rows[:6]),
-                    "sources": [
-                        {
-                            "file_name": "service_plans (SQL) · bang_gia_cloud_vps.pdf",
-                            "source_page": rows[0]["source_page"],
-                            "similarity": 0.99,
-                        }
-                    ],
+    matched_plans = find_plans(norm) or (find_plans(context_norm) if context_norm != norm else [])
+    if matched_plans:
+        pages = sorted({p["source_page"] for p in matched_plans})
+        header = (
+            "Thông tin các gói dịch vụ từ CSDL:"
+            if len(matched_plans) > 1
+            else f"Thông tin chi tiết gói {matched_plans[0]['plan_name']} từ CSDL:"
+        )
+        return {
+            "matched": True,
+            "intentType": "COMPARE_SERVICE" if len(matched_plans) > 1 else "SQL_PRICING",
+            "planCount": len(matched_plans),
+            "plans": [dict(p) for p in matched_plans],
+            "answer": f"{header}\n" + "\n".join(format_plan_line(p) for p in matched_plans),
+            "sources": [
+                {
+                    "file_name": "service_plans (SQL) · bang_gia_cloud_vps.pdf",
+                    "source_page": pg,
+                    "similarity": 1.0,
                 }
+                for pg in pages
+            ],
+        }
 
-            # F. Tổng quan bảng giá theo nhóm dịch vụ (khi hỏi giá/gói mà không phải câu hỏi kỹ thuật RAG)
-            is_tech_rag_question = bool(
-                re.search(
-                    r"\b(khac\s*gi|cong\s*nghe|luu\s*tru|du\s*phong|su\s*co|phuc\s*hoi|failover|ban\s*ghi|xac\s*thuc|spf|dkim|hoan\s*tien|chuyen\s*du\s*lieu|backup|openstack|ceph|uu\s*dai|khuyen\s*mai|12\s*thang|giao\s*thuc|kubernetes|k8s)\b",
-                    norm,
-                )
+    # A2. Các dịch vụ mở rộng (Cloud GPU, VPS Global/Singapore, Dedicated, Storage, Backup):
+    # Nếu DB có bản ghi thuộc nhóm mở rộng thì trả SQL; ngược lại nhường RAG (bộ 20 gói cơ bản).
+    ext_cat = _detect_extended_category(norm) or (_detect_extended_category(context_norm) if context_norm != norm else None)
+    if ext_cat and _is_rag_only_service_query(norm):
+        ext_rows = [
+            p
+            for p in all_plans
+            if p["service_category"] == ext_cat
+            and (
+                ext_cat != "CLOUD_VPS"
+                or "global" in strip_vietnamese_tones(p.get("plan_name") or "")
+                or "singapore" in strip_vietnamese_tones(p.get("service_details") or "")
             )
-            if effective_category and has_price_cue and not is_tech_rag_question:
-                cat_rows = [p for p in all_plans if p["service_category"] == effective_category]
-                if cat_rows:
-                    return {
-                        "matched": True,
-                        "intentType": "SQL_PRICING",
-                        "planCount": len(cat_rows),
-                        "plans": [_serialize_plan_row(p) for p in cat_rows],
-                        "answer": f"Bảng giá {effective_category.replace('_', ' ')} hiện hành trong CSDL ({len(cat_rows)} gói):\n"
-                        + "\n".join(format_plan_line(p) for p in cat_rows),
-                        "sources": [
-                            {
-                                "file_name": "service_plans (SQL) · bang_gia_cloud_vps.pdf",
-                                "source_page": cat_rows[0]["source_page"],
-                                "similarity": 0.96,
-                            }
-                        ],
+        ]
+        if ext_rows and re.search(r"\b(gia|bang\s*gia|bao\s*nhieu|goi|cau\s*hinh|thong\s*so|duoi|so\s*sanh)\b", norm):
+            return {
+                "matched": True,
+                "intentType": "SQL_PRICING",
+                "planCount": len(ext_rows),
+                "plans": [dict(p) for p in ext_rows[:6]],
+                "answer": f"Bảng giá {ext_cat.replace('_', ' ')} hiện hành trong CSDL ({len(ext_rows)} gói):\n"
+                + "\n".join(format_plan_line(p) for p in ext_rows[:6]),
+                "sources": [
+                    {
+                        "file_name": "service_plans (SQL) · bang_gia_cloud_vps.pdf",
+                        "source_page": ext_rows[0]["source_page"],
+                        "similarity": 0.96,
                     }
+                ],
+            }
+        return {"matched": False}
+
+    if _is_rag_only_service_query(norm) or (
+        _detect_category(norm) is None and _is_rag_only_service_query(context_norm)
+    ):
+        return {"matched": False}
+
+    # B. Tra cứu băng thông Colocation (VD: "Colocation 300Mbps")
+    mbps_match = re.search(r"(\d+)\s*mbps", norm)
+    if mbps_match and any(k in context_norm for k in ("colo", "cho dat", "rack")):
+        bw = f"{mbps_match.group(1)}mbps"
+        bw_matches = [
+            p
+            for p in all_plans
+            if p["service_category"] == "COLOCATION"
+            and f"trongnuoc{bw}"
+            in re.sub(r"\s+", "", strip_vietnamese_tones(p.get("service_details") or ""))
+        ]
+        if bw_matches:
+            pages = sorted({p["source_page"] for p in bw_matches})
+            return {
+                "matched": True,
+                "intentType": "SQL_PRICING",
+                "planCount": len(bw_matches),
+                "plans": [dict(p) for p in bw_matches],
+                "answer": f"Kết quả tra cứu gói Chỗ đặt máy chủ (Colocation {mbps_match.group(1)}Mbps):\n"
+                + "\n".join(format_plan_line(p) for p in bw_matches),
+                "sources": [
+                    {
+                        "file_name": "service_plans (SQL) · bang_gia_cloud_vps.pdf",
+                        "source_page": pg,
+                        "similarity": 0.98,
+                    }
+                    for pg in pages
+                ],
+            }
+
+    # C. Tư vấn cấu hình theo tải người dùng đồng thời (Test #13)
+    user_load = re.search(r"(\d+)\s*(?:nguoi\s*dung|user|ccu|truy\s*cap\s*cung\s*luc)", norm)
+    if user_load:
+        users = int(user_load.group(1))
+        if users >= 800:
+            min_cpu, max_cpu = 12, 32
+        elif users >= 300:
+            min_cpu, max_cpu = 10, 12
+        elif users >= 100:
+            min_cpu, max_cpu = 6, 8
+        else:
+            min_cpu, max_cpu = 2, 6
+
+        rec_rows = [
+            p
+            for p in all_plans
+            if p.get("vcpu") is not None and min_cpu <= int(p["vcpu"]) <= max_cpu
+        ][:3]
+        if rec_rows:
+            return {
+                "matched": True,
+                "intentType": "SQL_SIZING",
+                "planCount": len(rec_rows),
+                "plans": [dict(p) for p in rec_rows],
+                "answer": (
+                    f"Với tải khoảng {format_vnd(users)} người dùng đồng thời, các gói cấu hình "
+                    f"{min_cpu}–{max_cpu} vCPU phù hợp trong CSDL:\n"
+                    + "\n".join(format_plan_line(p) for p in rec_rows)
+                ),
+                "sources": [
+                    {
+                        "file_name": "service_plans (SQL) · bang_gia_cloud_vps.pdf",
+                        "source_page": rec_rows[0]["source_page"],
+                        "similarity": 0.95,
+                    }
+                ],
+            }
+
+    category = _detect_category(norm)
+    effective_category = category or (_detect_category(context_norm) if context_norm != norm else None)
+
+    # D. Tra cứu theo số nhân vCPU hoặc dung lượng RAM
+    cpu_match = re.search(r"(\d+)\s*(?:cores?|vcpu|nhan\s*cpu)", norm)
+    ram_match = re.search(r"(\d+(?:[.,]\d+)?)\s*gb\s*ram", norm)
+    if cpu_match or ram_match:
+        cores = int(cpu_match.group(1)) if cpu_match else None
+        ram_gb = float(ram_match.group(1).replace(",", ".")) if ram_match else None
+        filtered = [
+            p
+            for p in all_plans
+            if (not effective_category or p["service_category"] == effective_category)
+            and (cores is None or p.get("vcpu") == cores)
+            and (ram_gb is None or float(p.get("ram_base_gb") or 0) >= ram_gb)
+        ]
+        if filtered:
+            return {
+                "matched": True,
+                "intentType": "SQL_PRICING",
+                "planCount": len(filtered),
+                "plans": [dict(p) for p in filtered],
+                "answer": "Các gói máy chủ khớp cấu hình trong CSDL:\n"
+                + "\n".join(format_plan_line(p) for p in filtered[:6]),
+                "sources": [
+                    {
+                        "file_name": "service_plans (SQL) · bang_gia_cloud_vps.pdf",
+                        "source_page": filtered[0]["source_page"],
+                        "similarity": 0.98,
+                    }
+                ],
+            }
+
+    # E. Lọc gói dịch vụ theo trần ngân sách (US-01)
+    budget = parse_vietnamese_budget(question)
+    has_price_cue = budget is not None or bool(
+        re.search(r"\b(gia|bang\s*gia|bao\s*nhieu(?:\s*tien)?|duoi|re\s*nhat|cac\s*goi|chi\s*phi|muc\s*gia)\b", norm)
+    )
+    if budget is not None:
+        target_cat = effective_category
+        rows = [
+            p
+            for p in all_plans
+            if p.get("price_vnd") is not None
+            and int(p["price_vnd"]) <= budget
+            and (not target_cat or p["service_category"] == target_cat)
+        ]
+        if not rows:
+            cheapest = next(
+                (
+                    p
+                    for p in all_plans
+                    if p.get("price_vnd") is not None and (not target_cat or p["service_category"] == target_cat)
+                ),
+                None,
+            )
+            extra = (
+                f" Gói thấp nhất của nhóm này đang là {cheapest['plan_name']} "
+                f"({format_vnd(cheapest['price_vnd'])} ₫/tháng)."
+                if cheapest
+                else ""
+            )
+            return {
+                "matched": True,
+                "intentType": "SQL_PRICING",
+                "planCount": 0,
+                "plans": [],
+                "cheapestPlan": dict(cheapest) if cheapest else None,
+                "answer": f"Hiện tại không có gói {target_cat or 'dịch vụ'} nào dưới mức ngân sách {format_vnd(budget)} ₫/tháng.{extra}",
+                "sources": [
+                    {
+                        "file_name": "service_plans (SQL) · bang_gia_cloud_vps.pdf",
+                        "source_page": cheapest["source_page"],
+                        "similarity": 0.9,
+                    }
+                ]
+                if cheapest
+                else [],
+            }
+
+        cat_label = target_cat.replace("_", " ") if target_cat else "dịch vụ"
+        return {
+            "matched": True,
+            "intentType": "SQL_PRICING",
+            "planCount": len(rows),
+            "plans": [dict(p) for p in rows],
+            "answer": f"Danh sách đầy đủ {len(rows)} gói {cat_label} thỏa mãn ngân sách dưới {format_vnd(budget)} ₫/tháng:\n"
+            + "\n".join(format_plan_line(p) for p in rows[:6]),
+            "sources": [
+                {
+                    "file_name": "service_plans (SQL) · bang_gia_cloud_vps.pdf",
+                    "source_page": rows[0]["source_page"],
+                    "similarity": 0.99,
+                }
+            ],
+        }
+
+    # F. Tổng quan bảng giá theo nhóm dịch vụ (khi hỏi giá/gói mà không phải câu hỏi kỹ thuật RAG)
+    is_tech_rag_question = bool(
+        re.search(
+            r"\b(khac\s*gi|cong\s*nghe|luu\s*tru|du\s*phong|su\s*co|phuc\s*hoi|failover|ban\s*ghi|xac\s*thuc|spf|dkim|hoan\s*tien|chuyen\s*du\s*lieu|backup|openstack|ceph|uu\s*dai|khuyen\s*mai|12\s*thang|giao\s*thuc|kubernetes|k8s)\b",
+            norm,
+        )
+    )
+    if effective_category and has_price_cue and not is_tech_rag_question:
+        cat_rows = [p for p in all_plans if p["service_category"] == effective_category]
+        if cat_rows:
+            return {
+                "matched": True,
+                "intentType": "SQL_PRICING",
+                "planCount": len(cat_rows),
+                "plans": [dict(p) for p in cat_rows],
+                "answer": f"Bảng giá {effective_category.replace('_', ' ')} hiện hành trong CSDL ({len(cat_rows)} gói):\n"
+                + "\n".join(format_plan_line(p) for p in cat_rows),
+                "sources": [
+                    {
+                        "file_name": "service_plans (SQL) · bang_gia_cloud_vps.pdf",
+                        "source_page": cat_rows[0]["source_page"],
+                        "similarity": 0.96,
+                    }
+                ],
+            }
 
     return {"matched": False}
 
@@ -518,12 +555,16 @@ def try_query_service_plans_sql(question: str, effective_query: str | None = Non
 def try_query_customer_contract_sql(question: str) -> dict:
     """Tra cứu thông tin hợp đồng khi khách cung cấp đồng thời Mã hợp đồng (HNSV... / HD...) và Số điện thoại."""
     norm = strip_vietnamese_tones(question)
-    has_contract_cue = bool(
-        re.search(r"\b(hop\s*dong|ma\s*hd|hnsv\d*|hd[-\s]?\d+|gia\s*han|het\s*han|kiem\s*tra\s*goi)\b", norm)
-    )
     code_match = re.search(r"\b(?:HD[-_])?(HNSV\d{4,10}|HD[-_]?[A-Z0-9]{3,12})\b", question.upper())
+    has_explicit_contract_lookup = bool(
+        re.search(
+            r"\b(?:kiem\s*tra|tra\s*cuu|xem|hieu\s*luc|thoi\s*han|gia\s*han)\b.{0,24}\b(?:hop\s*dong|ma\s*hd)\b"
+            r"|\b(?:hop\s*dong|ma\s*hd)\b.{0,24}\b(?:con\s+hieu\s*luc|het\s*han|den\s+khi\s+nao|ma\s+la|cua\s+toi)\b",
+            norm,
+        )
+    )
 
-    if not has_contract_cue and not code_match:
+    if not code_match and not has_explicit_contract_lookup:
         return {"matched": False}
 
     text_without_code = question
@@ -544,37 +585,81 @@ def try_query_customer_contract_sql(question: str) -> dict:
             "sources": [],
         }
 
-    contract_code = code_match.group(1).strip()
+    contract_code = code_match.group(1).strip().upper()
     raw_phone = phone_match.group(0)
     normalized_phone = "0" + raw_phone[3:] if raw_phone.startswith("+84") else raw_phone
 
+    row = None
     try:
         with get_connection() as conn:
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT
-                        c.contract_code,
-                        c.customer_name,
-                        c.customer_phone,
-                        c.plan_code,
-                        p.plan_name,
-                        c.service_summary,
-                        c.start_date,
-                        c.end_date,
-                        c.billing_cycle,
-                        c.total_amount,
-                        c.status,
-                        c.notes
-                    FROM customer_contracts c
-                    LEFT JOIN service_plans p ON c.plan_code = p.plan_code
-                    WHERE UPPER(c.contract_code) = %s
-                      AND REGEXP_REPLACE(c.customer_phone, '[^0-9]', '', 'g') = %s
-                    LIMIT 1;
-                    """,
-                    (contract_code, normalized_phone),
-                )
-                row = cur.fetchone()
+                try:
+                    cur.execute(
+                        """
+                        SELECT
+                            c.contract_code,
+                            c.customer_name,
+                            c.customer_phone,
+                            c.plan_code,
+                            p.plan_name,
+                            c.service_summary,
+                            c.start_date,
+                            c.end_date,
+                            c.billing_cycle,
+                            c.total_amount,
+                            c.status,
+                            c.notes
+                        FROM customer_contracts c
+                        LEFT JOIN service_plans p ON c.plan_code = p.plan_code
+                        WHERE UPPER(c.contract_code) = %s
+                          AND REGEXP_REPLACE(c.customer_phone, '[^0-9]', '', 'g') = %s
+                        LIMIT 1;
+                        """,
+                        (contract_code, normalized_phone),
+                    )
+                    row = cur.fetchone()
+                except Exception:
+                    conn.rollback()
+                    cur.execute(
+                        """
+                        SELECT
+                            contract_code,
+                            customer_name,
+                            customer_phone,
+                            plan_code,
+                            service_summary,
+                            start_date,
+                            end_date,
+                            billing_cycle,
+                            total_amount,
+                            status,
+                            notes
+                        FROM customer_contracts;
+                        """
+                    )
+                    raw_rows = cur.fetchall() or []
+                    plan_name_by_code = {p["plan_code"]: p["plan_name"] for p in get_all_service_plans()}
+                    for rr in raw_rows:
+                        r_code = str(rr[0] or "").strip().upper()
+                        r_phone = re.sub(r"[^0-9]", "", str(rr[2] or ""))
+                        if r_phone.startswith("84") and len(r_phone) >= 10:
+                            r_phone = "0" + r_phone[2:]
+                        if r_code == contract_code and r_phone == normalized_phone:
+                            row = (
+                                rr[0],
+                                rr[1],
+                                rr[2],
+                                rr[3],
+                                plan_name_by_code.get(rr[3], rr[3]),
+                                rr[4],
+                                rr[5],
+                                rr[6],
+                                rr[7],
+                                rr[8],
+                                rr[9],
+                                rr[10],
+                            )
+                            break
     except Exception:
         row = None
 

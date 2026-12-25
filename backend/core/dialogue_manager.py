@@ -835,10 +835,20 @@ class DialogueManager:
             )
 
         # 12. Retrieve RAG (knowledge/policy/payment/renewal/promotion/migration/fallback)
+        # If asking promotion AND plan list/pricing together, enable both SQL and RAG
+        promo_needs_sql = (
+            intent.primary_intent == IntentType.PROMOTION
+            and bool(re.search(r"\b(co\s+nhung\s+goi\s+nao|cac\s+goi|bang\s+gia|gia\s+bao\s+nhieu)\b", raw_norm))
+        )
         return DialogueDecision(
-            action=DialogueAction.RETRIEVE_RAG,
-            reason="Truy xuất kiến thức kỹ thuật hoặc chính sách dịch vụ từ kho tài liệu RAG.",
+            action=DialogueAction.QUERY_DATABASE if promo_needs_sql else DialogueAction.RETRIEVE_RAG,
+            reason=(
+                "Truy vấn đồng thời danh sách gói dịch vụ (SQL) và chính sách khuyến mãi (RAG)."
+                if promo_needs_sql
+                else "Truy xuất kiến thức kỹ thuật hoặc chính sách dịch vụ từ kho tài liệu RAG."
+            ),
             confidence=max(intent.confidence, 0.80),
+            needs_sql=promo_needs_sql,
             needs_rag=True,
             target_services=target_services,
         )

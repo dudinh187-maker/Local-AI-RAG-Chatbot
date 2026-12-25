@@ -47,6 +47,7 @@ def record_ai_log(
     error_message: str | None = None,
     query: str | None = None,
     response_preview: str | None = None,
+    phase_timings: dict[str, Any] | None = None,
 ) -> int | None:
     """Ghi nhật ký vòng đời LLM/RAG vào bảng ai_logs sau khi che PII (best-effort)."""
     p_tok = max(0, int(prompt_tokens or 0))
@@ -57,40 +58,85 @@ def record_ai_log(
     masked_q = mask_pii(query)[:500]
     masked_resp = mask_pii(response_preview)[:500]
     masked_err = mask_pii(error_message)[:500] if error_message else None
+    clean_timings: dict[str, float | int] = {}
+    if isinstance(phase_timings, dict):
+        for k, v in phase_timings.items():
+            if v is None:
+                continue
+            try:
+                clean_timings[str(k)[:40]] = round(max(0.0, float(v)), 2)
+            except (TypeError, ValueError):
+                continue
+    timings_json = json.dumps(clean_timings, ensure_ascii=False)
 
     try:
         with get_connection() as conn:
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO ai_logs (
-                        session_id, endpoint, model_name, model_mode,
-                        retrieval_mode, intent_type, prompt_tokens, completion_tokens,
-                        total_tokens, tokens_per_sec, latency_ms, status,
-                        error_message, masked_query, masked_response_preview, created_at
+                try:
+                    cur.execute(
+                        """
+                        INSERT INTO ai_logs (
+                            session_id, endpoint, model_name, model_mode,
+                            retrieval_mode, intent_type, prompt_tokens, completion_tokens,
+                            total_tokens, tokens_per_sec, latency_ms, status,
+                            error_message, masked_query, masked_response_preview,
+                            phase_timings, created_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                        RETURNING log_id;
+                        """,
+                        (
+                            session_id,
+                            (endpoint or "/api/chat")[:120],
+                            (model_name or "")[:120],
+                            (model_mode or "base")[:40],
+                            (retrieval_mode or "")[:80],
+                            (intent_type or "")[:80],
+                            p_tok,
+                            c_tok,
+                            total_tok,
+                            tps,
+                            lat,
+                            (status or "ok")[:40],
+                            masked_err,
+                            masked_q,
+                            masked_resp,
+                            timings_json,
+                            _now_iso(),
+                        ),
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    RETURNING log_id;
-                    """,
-                    (
-                        session_id,
-                        (endpoint or "/api/chat")[:120],
-                        (model_name or "")[:120],
-                        (model_mode or "base")[:40],
-                        (retrieval_mode or "")[:80],
-                        (intent_type or "")[:80],
-                        p_tok,
-                        c_tok,
-                        total_tok,
-                        tps,
-                        lat,
-                        (status or "ok")[:40],
-                        masked_err,
-                        masked_q,
-                        masked_resp,
-                        _now_iso(),
-                    ),
-                )
+                except Exception:
+                    conn.rollback()
+                    cur.execute(
+                        """
+                        INSERT INTO ai_logs (
+                            session_id, endpoint, model_name, model_mode,
+                            retrieval_mode, intent_type, prompt_tokens, completion_tokens,
+                            total_tokens, tokens_per_sec, latency_ms, status,
+                            error_message, masked_query, masked_response_preview, created_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        RETURNING log_id;
+                        """,
+                        (
+                            session_id,
+                            (endpoint or "/api/chat")[:120],
+                            (model_name or "")[:120],
+                            (model_mode or "base")[:40],
+                            (retrieval_mode or "")[:80],
+                            (intent_type or "")[:80],
+                            p_tok,
+                            c_tok,
+                            total_tok,
+                            tps,
+                            lat,
+                            (status or "ok")[:40],
+                            masked_err,
+                            masked_q,
+                            masked_resp,
+                            _now_iso(),
+                        ),
+                    )
                 row = cur.fetchone()
             conn.commit()
         return int(row[0]) if row else None
@@ -208,6 +254,17 @@ def _parse_iso_dt(val: Any) -> datetime | None:
     return None
 
 
+def _percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(float(v) for v in values)
+    idx = (len(ordered) - 1) * (pct / 100.0)
+    lo = int(idx)
+    hi = min(lo + 1, len(ordered) - 1)
+    frac = idx - lo
+    return round(ordered[lo] * (1.0 - frac) + ordered[hi] * frac, 2)
+
+
 def get_ai_metrics(hours: int = 24) -> dict[str, Any]:
     """Tổng hợp số liệu vận hành AI từ ai_logs, ai_feedback và ai_evaluations."""
     window_hours = max(1, min(int(hours or 24), 720))
@@ -215,15 +272,27 @@ def get_ai_metrics(hours: int = 24) -> dict[str, Any]:
 
     with get_connection() as conn:
         with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute(
-                """
-                SELECT log_id, model_name, model_mode, retrieval_mode,
-                       prompt_tokens, completion_tokens, total_tokens,
-                       tokens_per_sec, latency_ms, status, created_at
-                FROM ai_logs
-                ORDER BY log_id DESC;
-                """
-            )
+            try:
+                cur.execute(
+                    """
+                    SELECT log_id, model_name, model_mode, retrieval_mode,
+                           prompt_tokens, completion_tokens, total_tokens,
+                           tokens_per_sec, latency_ms, status, phase_timings, created_at
+                    FROM ai_logs
+                    ORDER BY log_id DESC;
+                    """
+                )
+            except Exception:
+                conn.rollback()
+                cur.execute(
+                    """
+                    SELECT log_id, model_name, model_mode, retrieval_mode,
+                           prompt_tokens, completion_tokens, total_tokens,
+                           tokens_per_sec, latency_ms, status, created_at
+                    FROM ai_logs
+                    ORDER BY log_id DESC;
+                    """
+                )
             raw_logs = cur.fetchall()
 
             cur.execute(
@@ -326,11 +395,57 @@ def get_ai_metrics(hours: int = 24) -> dict[str, Any]:
             "createdAt": dt.isoformat() if dt else str(ev.get("created_at") or ""),
         }
 
+    latency_vals = [float(r.get("latency_ms") or 0) for r in logs]
+    p50_latency = _percentile(latency_vals, 50)
+    p95_latency = _percentile(latency_vals, 95)
+
+    phase_buckets: dict[str, list[float]] = {
+        "nlu_ms": [],
+        "sql_ms": [],
+        "embed_ms": [],
+        "retrieval_ms": [],
+        "llm_ttfb_ms": [],
+        "llm_gen_ms": [],
+        "validator_ms": [],
+    }
+    for r in logs:
+        pt = r.get("phase_timings")
+        if isinstance(pt, str):
+            try:
+                pt = json.loads(pt)
+            except Exception:
+                pt = None
+        if not isinstance(pt, dict):
+            continue
+        for pk in phase_buckets:
+            val = pt.get(pk)
+            if val is None:
+                continue
+            try:
+                fval = float(val)
+                if fval >= 0:
+                    phase_buckets[pk].append(fval)
+            except (TypeError, ValueError):
+                continue
+
+    phase_averages = {
+        pk: round(sum(vals) / len(vals), 2) if vals else 0.0
+        for pk, vals in phase_buckets.items()
+    }
+    ttfb_vals = phase_buckets["llm_ttfb_ms"]
+    avg_ttfb = phase_averages["llm_ttfb_ms"]
+    p95_ttfb = _percentile(ttfb_vals, 95)
+
     return {
         "totalRequests": total_requests,
         "errorCount": error_count,
         "errorRate": round((error_count / total_requests) * 100, 2) if total_requests else 0.0,
         "avgLatencyMs": avg_latency,
+        "p50LatencyMs": p50_latency,
+        "p95LatencyMs": p95_latency,
+        "avgTtfbMs": avg_ttfb,
+        "p95TtfbMs": p95_ttfb,
+        "phaseAveragesMs": phase_averages,
         "avgTokensPerSec": avg_tps,
         "totalPromptTokens": total_prompt,
         "totalCompletionTokens": total_completion,

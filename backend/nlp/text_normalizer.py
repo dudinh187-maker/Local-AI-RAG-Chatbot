@@ -52,6 +52,18 @@ ABBREVIATIONS: dict[str, str] = {
     "ll": "lien lac",
     "lh": "lien he",
     "gap": "gap",
+    "k8s": "kubernetes",
+    "sg": "singapore",
+    "hcm": "ho chi minh",
+    "hn": "ha noi",
+    "bd": "binh duong",
+    "bw": "bang thong",
+    "dc": "duoc",
+    "km": "khuyen mai",
+    "bk": "backup",
+    "dl": "du lieu",
+    "cty": "cong ty",
+    "dn": "doanh nghiep",
 }
 
 # Common domain/Vietnamese typos (post tone-stripping)

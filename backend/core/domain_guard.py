@@ -105,16 +105,16 @@ def check_domain_lock(
     if not norm:
         return False, "empty"
 
-    # Explicit off-topic / token-abuse check (even if user sprinkles a single word like "server")
+    # Explicit off-topic / token-abuse check (even if user sprinkles a single word like "server" or "gia")
     has_domain = bool(_DOMAIN_ALLOW_RE.search(norm))
     has_hard_offtopic = bool(_HARD_OFFTOPIC_RE.search(norm))
 
     if has_hard_offtopic and not has_domain:
         return False, "offtopic_token_guard"
 
-    # Reject coding / essay / general-AI token-abuse prompts even if they loosely mention "web" or "app"
+    # Reject finance/coding/essay/general-AI token-abuse prompts even if they loosely mention "gia"/"web"/"app"
     if has_hard_offtopic and re.search(
-        r"\b(viet\s+code|giai\s+toan|lam\s+tho|viet\s+van|ke\s+chuyen|bai\s+luan|leetcode|xo\s+so|bong\s+da|thoi\s+tiet)\b",
+        r"\b(gia\s+vang|co\s+phieu|chung\s+khoan|sjc|bitcoin|tien\s+ao|ty\s+gia\s+ngoai\s+te|viet\s+code|giai\s+toan|lam\s+tho|viet\s+van|ke\s+chuyen|bai\s+luan|leetcode|xo\s+so|bong\s+da|thoi\s+tiet)\b",
         norm,
     ):
         return False, "offtopic_token_abuse"

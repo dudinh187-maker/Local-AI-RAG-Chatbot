@@ -1124,6 +1124,14 @@
             bubble.textContent = streamedText;
             if (chatMessages) chatMessages.scrollTop = chatMessages.scrollHeight;
           }
+        } else if (eventName === 'replace' && payload && typeof payload.reply === 'string') {
+          streamedText = payload.reply;
+          if (typingNode) typingNode.classList.remove('chat-msg--typing');
+          if (bubble) {
+            bubble.innerHTML = '';
+            renderChatAnswer(bubble, payload.reply);
+            if (chatMessages) chatMessages.scrollTop = chatMessages.scrollHeight;
+          }
         } else if (eventName === 'done' && payload) {
           finalPayload = payload;
         } else if (eventName === 'error' && payload) {

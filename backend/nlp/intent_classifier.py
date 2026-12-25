@@ -228,7 +228,8 @@ def _llm_classify_intent(message: str, context_hint: str = "") -> IntentType | N
     try:
         from backend.core.fast_cache import acquire_ollama_slot
 
-        nlu_wait_s = max(0.05, float(os.getenv("OLLAMA_NLU_QUEUE_TIMEOUT", "15.0")))
+        nlu_wait_s = max(0.05, float(os.getenv("OLLAMA_NLU_QUEUE_TIMEOUT", "2.0")))
+        nlu_http_timeout = max(1.0, float(os.getenv("NLU_LLM_FALLBACK_TIMEOUT", "4.0")))
         with acquire_ollama_slot(timeout=nlu_wait_s) as acquired:
             if not acquired:
                 return None
@@ -246,7 +247,7 @@ def _llm_classify_intent(message: str, context_hint: str = "") -> IntentType | N
                         "num_predict": 60,
                     },
                 },
-                timeout=25,
+                timeout=nlu_http_timeout,
             )
             resp.raise_for_status()
             content = (resp.json().get("message", {}).get("content") or "").strip()

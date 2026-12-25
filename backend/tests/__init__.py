@@ -207,6 +207,7 @@ class InMemoryPostgres:
             "cited_sources",
             "embedding_json",
             "details_json",
+            "phase_timings",
         }
         self._defaults: dict[str, dict[str, Any]] = {
             "customer_profiles": {
@@ -797,12 +798,16 @@ class _FakeConnection:
 def _reset_runtime_caches_and_state() -> None:
     import backend.core.context_manager as context_manager
     import backend.core.fast_cache as fast_cache
+    import backend.database.connection as db_conn
     import backend.database.migrations as migrations
     import backend.services.chat_service as chat_service
+
+    db_conn._DB_DOWN_UNTIL = 0.0
 
     fast_cache.CHAT_RESPONSE_CACHE.clear()
     fast_cache.SQL_PLANS_CACHE.clear()
     fast_cache.RAG_RETRIEVAL_CACHE.clear()
+    fast_cache.EMBEDDING_CACHE.clear()
 
     with fast_cache._TAGS_LOCK:
         fast_cache._TAGS_CACHE.update(

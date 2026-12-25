@@ -60,7 +60,7 @@ TECHNICAL_KEYWORDS = [
 DOMAIN_CONSULTATION_KEYWORDS = [
     "cung cap nhung dich vu gi", "cung cap dich vu nao",
     "cac dich vu cua ben ban", "dich vu ben ban", "dich vu cua cong ty",
-    "dich vu gcn", "gcn cung cap", "ben ban co dich vu",
+    "dich vu 168winwin", "168winwin cung cap", "ben ban co dich vu",
     "goi dich vu", "bang gia dich vu", "cau hinh nao",
     "bao nhieu user", "bao nhieu nguoi dung", "nguoi dung dong thoi",
     "user dong thoi", "chiu tai", "kha nang chiu tai",

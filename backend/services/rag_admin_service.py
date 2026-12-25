@@ -1,7 +1,9 @@
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from backend.core.fast_cache import invalidate_knowledge_caches
 from backend.database.connection import get_connection, register_pgvector
+from backend.nlp.text_normalizer import strip_vietnamese_tones
 from backend.rag.chunking import split_pages_into_chunks
 from backend.rag.document_loader import extract_uploaded_pages
 from backend.rag.embedding import create_embeddings_batch
@@ -88,37 +90,74 @@ def ingest_rag_document(
 
             if has_pgvector:
                 for idx, (chunk, vec) in enumerate(zip(chunks, vectors), start=1):
-                    cur.execute(
-                        """
-                        INSERT INTO rag_chunks (document_id, chunk_index, chunk_content, source_page, embedding)
-                        VALUES (%s, %s, %s, %s, %s);
-                        """,
-                        (
-                            document_id,
-                            idx,
-                            chunk["text"],
-                            chunk["page"],
-                            Vector(vec) if isinstance(vec, list) else None,
-                        ),
-                    )
+                    norm_txt = strip_vietnamese_tones(chunk["text"]).lower()
+                    try:
+                        cur.execute(
+                            """
+                            INSERT INTO rag_chunks (document_id, chunk_index, chunk_content, search_text_norm, source_page, embedding)
+                            VALUES (%s, %s, %s, %s, %s, %s);
+                            """,
+                            (
+                                document_id,
+                                idx,
+                                chunk["text"],
+                                norm_txt,
+                                chunk["page"],
+                                Vector(vec) if isinstance(vec, list) else None,
+                            ),
+                        )
+                    except Exception:
+                        conn.rollback()
+                        cur.execute(
+                            """
+                            INSERT INTO rag_chunks (document_id, chunk_index, chunk_content, source_page, embedding)
+                            VALUES (%s, %s, %s, %s, %s);
+                            """,
+                            (
+                                document_id,
+                                idx,
+                                chunk["text"],
+                                chunk["page"],
+                                Vector(vec) if isinstance(vec, list) else None,
+                            ),
+                        )
             else:
                 for idx, (chunk, vec) in enumerate(zip(chunks, vectors), start=1):
-                    cur.execute(
-                        """
-                        INSERT INTO rag_chunks (document_id, chunk_index, chunk_content, source_page, embedding_json)
-                        VALUES (%s, %s, %s, %s, %s::jsonb);
-                        """,
-                        (
-                            document_id,
-                            idx,
-                            chunk["text"],
-                            chunk["page"],
-                            json.dumps(vec) if isinstance(vec, list) else None,
-                        ),
-                    )
+                    norm_txt = strip_vietnamese_tones(chunk["text"]).lower()
+                    try:
+                        cur.execute(
+                            """
+                            INSERT INTO rag_chunks (document_id, chunk_index, chunk_content, search_text_norm, source_page, embedding_json)
+                            VALUES (%s, %s, %s, %s, %s, %s::jsonb);
+                            """,
+                            (
+                                document_id,
+                                idx,
+                                chunk["text"],
+                                norm_txt,
+                                chunk["page"],
+                                json.dumps(vec) if isinstance(vec, list) else None,
+                            ),
+                        )
+                    except Exception:
+                        conn.rollback()
+                        cur.execute(
+                            """
+                            INSERT INTO rag_chunks (document_id, chunk_index, chunk_content, source_page, embedding_json)
+                            VALUES (%s, %s, %s, %s, %s::jsonb);
+                            """,
+                            (
+                                document_id,
+                                idx,
+                                chunk["text"],
+                                chunk["page"],
+                                json.dumps(vec) if isinstance(vec, list) else None,
+                            ),
+                        )
 
         conn.commit()
 
+    invalidate_knowledge_caches()
     return {
         "documentId": document_id,
         "chunksCreated": len(chunks),
@@ -147,20 +186,23 @@ def ensure_rag_hnsw_index() -> dict:
 def sync_raw_markdown_documents(
     raw_dir: Path | None = None,
     admin_username: str = "admin",
+    force_replace: bool = False,
 ) -> dict:
-    """Quét 02_Data/raw/*.md, nạp các tài liệu chưa có trong rag_documents và đảm bảo HNSW index."""
+    """Quét 02_Data/raw/*.md, nạp (hoặc thay thế khi force_replace=True) tài liệu và đảm bảo HNSW index."""
     target_dir = raw_dir or (_PROJECT_ROOT / "02_Data" / "raw")
     md_files = sorted(target_dir.glob("*.md")) if target_dir.exists() else []
 
     with get_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT file_name FROM rag_documents;")
-            existing_names = {str(r[0]) for r in cur.fetchall() if r and r[0]}
+            cur.execute("SELECT document_id, file_name FROM rag_documents;")
+            existing_map = {str(r[1]): int(r[0]) for r in cur.fetchall() if r and r[1]}
 
     ingested: list[dict] = []
+    replaced: list[dict] = []
     skipped: list[str] = []
     for fpath in md_files:
-        if fpath.name in existing_names:
+        existing_id = existing_map.get(fpath.name)
+        if existing_id is not None and not force_replace:
             skipped.append(fpath.name)
             continue
         res = ingest_rag_document(
@@ -168,13 +210,20 @@ def sync_raw_markdown_documents(
             file_name=fpath.name,
             status="approved",
             raw_bytes=fpath.read_bytes(),
+            document_id=existing_id if (existing_id is not None and force_replace) else None,
         )
-        ingested.append({"fileName": fpath.name, **res})
-        existing_names.add(fpath.name)
+        if existing_id is not None and force_replace:
+            replaced.append({"fileName": fpath.name, **res})
+        else:
+            ingested.append({"fileName": fpath.name, **res})
+            existing_map[fpath.name] = int(res["documentId"])
 
     hnsw_info = ensure_rag_hnsw_index()
+    if ingested or replaced:
+        invalidate_knowledge_caches()
     return {
         "ingested": ingested,
+        "replaced": replaced,
         "skipped": skipped,
         "hnswIndex": hnsw_info,
     }

@@ -155,6 +155,7 @@ CREATE TABLE IF NOT EXISTS ai_logs (
 CREATE INDEX IF NOT EXISTS idx_ai_logs_created_at ON ai_logs(created_at);
 CREATE INDEX IF NOT EXISTS idx_ai_logs_model_name ON ai_logs(model_name);
 CREATE INDEX IF NOT EXISTS idx_ai_logs_status ON ai_logs(status);
+ALTER TABLE ai_logs ADD COLUMN IF NOT EXISTS phase_timings JSONB NOT NULL DEFAULT '{}'::jsonb;
 
 -- 8. ai_feedback
 CREATE TABLE IF NOT EXISTS ai_feedback (
@@ -184,6 +185,8 @@ CREATE TABLE IF NOT EXISTS ai_evaluations (
 );
 
 CREATE INDEX IF NOT EXISTS idx_ai_evaluations_created_at ON ai_evaluations(created_at);
+ALTER TABLE rag_chunks ADD COLUMN IF NOT EXISTS search_text_norm TEXT;
+CREATE INDEX IF NOT EXISTS idx_rag_chunks_fts ON rag_chunks USING gin (to_tsvector('simple', COALESCE(search_text_norm, chunk_content)));
 
 -- 10. Conditional pgvector HNSW index (safe even if pgvector/embedding column is not enabled yet)
 DO $$

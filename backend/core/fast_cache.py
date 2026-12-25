@@ -77,6 +77,42 @@ RAG_RETRIEVAL_CACHE = TTLLRUCache(
     default_ttl_seconds=float(os.getenv("RAG_CACHE_TTL_SEC", "180")),
 )
 
+EMBEDDING_CACHE = TTLLRUCache(
+    max_size=int(os.getenv("EMBEDDING_CACHE_MAX_SIZE", "2048")),
+    default_ttl_seconds=float(os.getenv("EMBEDDING_CACHE_TTL_SEC", "1800")),
+)
+
+
+def normalize_cache_query(text: str) -> str:
+    """Normalize query text for higher cache hit rate on punctuation/whitespace variants."""
+    import re
+    import unicodedata
+
+    raw = str(text or "").replace("đ", "d").replace("Đ", "D")
+    deacc = "".join(ch for ch in unicodedata.normalize("NFD", raw) if unicodedata.category(ch) != "Mn")
+    cleaned = re.sub(r"[^\w\s]", " ", deacc.lower())
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def invalidate_knowledge_caches() -> None:
+    """Clear RAG retrieval and chat response caches after knowledge-base updates."""
+    RAG_RETRIEVAL_CACHE.clear()
+    CHAT_RESPONSE_CACHE.clear()
+
+
+def invalidate_plan_caches() -> None:
+    """Clear SQL plans and chat response caches after service_plans updates."""
+    SQL_PLANS_CACHE.clear()
+    CHAT_RESPONSE_CACHE.clear()
+
+
+def invalidate_all_caches() -> None:
+    """Clear all in-memory fast caches."""
+    CHAT_RESPONSE_CACHE.clear()
+    SQL_PLANS_CACHE.clear()
+    RAG_RETRIEVAL_CACHE.clear()
+    EMBEDDING_CACHE.clear()
+
 # Short-lived Ollama /api/tags probe cache to eliminate per-request HTTP probe latency
 _TAGS_LOCK = threading.Lock()
 _TAGS_CACHE: dict[str, Any] = {
