@@ -281,6 +281,8 @@ def _find_plan_mentions_in_segment(norm_seg: str, catalog_entries: list[tuple[st
     occupied: list[tuple[int, int]] = []
     hits: list[tuple[int, int, dict]] = []
     for norm_name, plan in catalog_entries:
+        if norm_name not in norm_seg:
+            continue
         escaped = re.escape(norm_name)
         pat = re.compile(rf"(?<![a-z0-9]){escaped}(?![a-z0-9])")
         for m in pat.finditer(norm_seg):
@@ -335,18 +337,20 @@ def _segment_specs_match(seg_norm: str, plan: dict) -> bool:
             if not valid_rams or all(abs(claimed_ram - vr) > 1e-6 for vr in valid_rams):
                 return False
 
-    # 3. Check SSD / Storage
+    # 3. Check SSD / Storage (support RAID/multi-disk notation like "2 x 480GB SSD" == 960GB, "2 x 1TB SSD" == 2048GB)
     ssd_patterns = (
-        re.compile(r"\b(\d+(?:[.,]\d+)?)\s*(gb|tb)\s*(?:ssd|nvme|storage|o\s*cung|luu\s*tru)\b"),
-        re.compile(r"\b(?:ssd|nvme|o\s*cung)\s*(?::\s*)?(\d+(?:[.,]\d+)?)\s*(gb|tb)\b"),
+        re.compile(r"\b(?:(\d+)\s*x\s*)?(\d+(?:[.,]\d+)?)\s*(gb|tb)\s*(?:ssd|nvme|storage|o\s*cung|luu\s*tru)\b"),
+        re.compile(r"\b(?:ssd|nvme|o\s*cung)\s*(?::\s*)?(?:(\d+)\s*x\s*)?(\d+(?:[.,]\d+)?)\s*(gb|tb)\b"),
     )
     expected_storage = plan.get("storage_gb")
     for pat in ssd_patterns:
         for m in pat.finditer(seg_norm):
-            val = float(m.group(1).replace(",", "."))
-            unit = m.group(2)
-            claimed_gb = round(val * 1024) if unit == "tb" else round(val)
-            if expected_storage is None or claimed_gb != int(expected_storage):
+            mult = int(m.group(1)) if m.group(1) else 1
+            val = float(m.group(2).replace(",", "."))
+            unit = m.group(3)
+            single_gb = round(val * 1024) if unit == "tb" else round(val)
+            claimed_gb = mult * single_gb
+            if expected_storage is None or (claimed_gb != int(expected_storage) and single_gb != int(expected_storage)):
                 return False
 
     return True
@@ -617,6 +621,20 @@ def validate_response(
     ctx_email = getattr(ctx, "email", None)
     if ctx_email:
         allowed_emails.add(str(ctx_email).strip().lower())
+    # BST-01: Illustrative example emails quoted verbatim from approved RAG docs (e.g. tenemail@gmail.com)
+    # are educational content, never another customer's PII.
+    for src in sources:
+        allowed_emails.update(_extract_emails(str(src.get("text") or "")))
+    for _ph_email in _extract_emails(draft_raw):
+        local_part, _, dom_part = _ph_email.partition("@")
+        if local_part in ("tenemail", "email", "example", "tenban", "yourname", "user") or dom_part in (
+            "example.com",
+            "tenmien.com",
+            "tenmien.vn",
+            "company.com",
+            "domain.com",
+        ):
+            allowed_emails.add(_ph_email)
 
     allowed_tickets: set[str] = set()
     action_status = getattr(decision, "action_status", None) or {}
@@ -674,11 +692,22 @@ def validate_response(
 
     # 5. Database Price & Spec Grounding Check
     grounded_prices: set[int] = set()
+    catalog_for_prices = _load_catalog(plans)
+    catalog_price_set = {
+        int(p["price_vnd"]) for p in catalog_for_prices if p.get("price_vnd") is not None
+    }
     for p in plans:
         if p.get("price_vnd") is not None:
             grounded_prices.add(int(p["price_vnd"]))
     for src in sources:
         grounded_prices.update(_extract_monetary_values(str(src.get("text") or "")))
+    # BST-04: Allow official catalog prices already quoted by the assistant in post-fence turns of THIS session
+    for msg in getattr(ctx, "recent_messages", None) or []:
+        msg_id = int(msg.get("message_id") or 0)
+        if fence_id > 0 and msg_id > 0 and msg_id <= fence_id:
+            continue
+        if msg.get("role") == "assistant":
+            grounded_prices.update(_extract_monetary_values(str(msg.get("content") or "")) & catalog_price_set)
     grounded_prices.update(_extract_monetary_values(clean_user))
     if getattr(ctx, "budget_vnd", None) is not None:
         grounded_prices.add(int(ctx.budget_vnd))
@@ -735,11 +764,83 @@ def validate_response(
             violations.append("ungrounded_claim")
 
     if not violations:
+        # BST-03 (K6-T5, K11-T4): Catch mathematical contradiction where a small LLM claims
+        # "no plan fits under budget X" even though SQL already returned valid plans <= X!
+        from backend.services.sql_service import format_plan_line, format_vnd, parse_vietnamese_budget
+
+        explicit_budget = parse_vietnamese_budget(clean_user)
+        if explicit_budget is not None and plans:
+            fitting_plans = [
+                p for p in plans
+                if p.get("price_vnd") is not None and int(p["price_vnd"]) <= int(explicit_budget)
+            ]
+            if fitting_plans and re.search(
+                r"\b("
+                r"khong\s+co\s+goi(?:\s+[\w\s]{0,24})?(?:phu\s+hop|duoi\s+\d+)|"
+                r"khong\s+the\s+lua\s+chon\s+bat\s+ky\s+goi|"
+                r"deu\s+vuot\s+qua\s+ngan\s+sach"
+                r")\b",
+                draft_norm,
+            ):
+                repaired = (
+                    f"Với ngân sách **{format_vnd(explicit_budget)} ₫/tháng**, "
+                    f"hiện có **{len(fitting_plans)} gói** phù hợp trong hệ thống 168winwin:\n"
+                    + "\n".join(format_plan_line(p) for p in fitting_plans[:5])
+                )
+                return ValidationResult(
+                    is_valid=True,
+                    violations=[],
+                    final_answer=repaired,
+                    replaced=True,
+                    fallback_category=None,
+                )
+
+        # BST-03/CTX-04 (K4-T5): Enforce rejected_plans hard constraint even when 3B LLM hallucinates a rejected plan name
+        rejected_set = {
+            strip_vietnamese_tones(str(rp)).lower().strip()
+            for rp in (getattr(ctx, "rejected_plans", None) or [])
+            if str(rp or "").strip()
+        }
+        if rejected_set and plans and action in ("consult_service", "query_database"):
+            mentioned_rejected = [
+                rp for rp in rejected_set
+                if rp in draft_norm and re.search(rf"(?<![a-z0-9]){re.escape(rp)}(?![a-z0-9])", draft_norm)
+            ]
+            if mentioned_rejected:
+                allowed_plans = [
+                    p for p in plans
+                    if strip_vietnamese_tones(str(p.get("plan_name") or "")).lower().strip() not in rejected_set
+                ]
+                if allowed_plans:
+                    repaired_rej = (
+                        "Dựa trên nhu cầu của bạn (đã loại bỏ các gói bạn không chọn trước đó), "
+                        "các gói phù hợp nhất hiện có trong hệ thống 168winwin:\n"
+                        + "\n".join(format_plan_line(p) for p in allowed_plans[:4])
+                    )
+                    return ValidationResult(
+                        is_valid=True,
+                        violations=[],
+                        final_answer=repaired_rej,
+                        replaced=True,
+                        fallback_category=None,
+                    )
+
+        # BST-03: Strip stray CJK/Chinese characters if a small multilingual LLM (qwen2.5:3b) leaks them
+        final_clean = draft_raw
+        if re.search(r"[\u4e00-\u9fff]", final_clean):
+            cleaned_sentences = [
+                seg for seg in re.split(r"(?<=[.!?\n])\s*", final_clean)
+                if seg.strip() and not re.search(r"[\u4e00-\u9fff]", seg)
+            ]
+            if cleaned_sentences:
+                final_clean = " ".join(s.strip() for s in cleaned_sentences).strip()
+            else:
+                final_clean = re.sub(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+", "", final_clean).strip()
         return ValidationResult(
             is_valid=True,
             violations=[],
-            final_answer=draft_raw,
-            replaced=False,
+            final_answer=final_clean,
+            replaced=final_clean != draft_raw,
             fallback_category=None,
         )
 

@@ -425,7 +425,7 @@ def verify_summary_against_grounded_facts(
         matched_plans = [
             (pn, orig_name, pv)
             for pn, orig_name, pv in plan_price_map
-            if re.search(rf"(?<![a-z0-9]){re.escape(pn)}(?![a-z0-9])", line_norm)
+            if pn in line_norm and re.search(rf"(?<![a-z0-9]){re.escape(pn)}(?![a-z0-9])", line_norm)
         ]
         line_bad = False
         if len(matched_plans) == 1:

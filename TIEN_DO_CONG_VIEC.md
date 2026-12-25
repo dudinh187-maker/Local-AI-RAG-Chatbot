@@ -344,14 +344,14 @@ flowchart TD
 
 ---
 
-## 7. Kế hoạch Hợp nhất Quản lý Ngữ cảnh & Tóm tắt Ngữ cảnh — Phương án C (CTX-01 → CTX-10)
+## 7. Kế hoạch Hợp nhất Quản lý Ngữ cảnh & Tóm tắt Ngữ cảnh — Phương án C (`CTX-01` → `CTX-10`)
 
-> **Trạng thái:** Đã phê duyệt & đang triển khai theo /goal (cập nhật ngày 25/12/2026).
-> Hợp nhất từ: Audit code (P0-1..P0-7, P1-1..P1-11, P2–P3), Báo cáo thực nghiệm Web UI K1–K10 (context_summarization_eval_report.md), 4 quyết định /grill-me (1A, 2-Strict, 4A, 5A + 3A) và **Phương án C** (memory_facts + summary_queue + CI K1–K10).
+> **Trạng thái:** **`DONE` 10/10 ticket** (cập nhật ngày `25/12/2026`).
+> Hợp nhất từ: Audit code (`P0-1..P0-7`, `P1-1..P1-11`, `P2–P3`), Báo cáo thực nghiệm Web UI `K1`–`K10` (`context_summarization_eval_report.md`), 4 quyết định kiến trúc (`1A`, `2-Strict`, `4A`, `5A + 3A`) và **Phương án C** (`memory_facts` + `summary_queue` + CI `K1`–`K10`).
 
 ### 7.1. Biểu đồ phụ thuộc
 
-``mermaid
+```mermaid
 flowchart TD
     C1["CTX-01 (P0) Cô lập phiên & Fence 2-Strict"] --> C2["CTX-02 (P0) Bảng memory_facts & Hậu kiểm"]
     C1 --> C3["CTX-03 (P0) Summary Queue & Runtime 1A"]
@@ -370,19 +370,55 @@ flowchart TD
     C7 --> C8
     C8 --> C9["CTX-09 (P1) CI Tự động K1-K10"]
     C9 --> C10["CTX-10 (P2) Nghiệm thu Live & Đồng bộ vanh"]
-``
+```
 
-### 7.2. Tổng quan & Trạng thái 10 Ticket (CTX-01 → CTX-10)
+### 7.2. Tổng quan & Trạng thái 10 Ticket (`CTX-01` → `CTX-10`)
 
 | Thứ tự | Mã ticket | Mục tiêu ngắn | Ưu tiên | Phụ thuộc | Trạng thái |
 | :---: | :--- | :--- | :---: | :--- | :---: |
-| 1 | CTX-01 | Cô lập phiên, Fence 2-Strict, chặn K9-A4/B4, sửa K1-T12, InMemoryPostgres | P0 | — | IN_PROGRESS |
-| 2 | CTX-02 | Bảng memory_facts + hậu kiểm số liệu K10-3b + cắt ranh giới câu + index DB | P0 | CTX-01 | TODO |
-| 3 | CTX-03 | summary_queue.py không tranh chấp GPU (1A), thống nhất model 3b, sửa Amnesia/Batch/SQL ≤ 7 | P0 | CTX-01, CTX-02 | TODO |
-| 4 | CTX-04 | Lọc ejected_plans mọi nhánh SQL (K4), sửa sizing/RAM/"rẻ hơn"/K6-T5 | P1 | CTX-01 | TODO |
-| 5 | CTX-05 | Slot tracking, state machine pending_options, coreference, reset bằng lời | P1 | CTX-01, CTX-04 | TODO |
-| 6 | CTX-06 | Context Recall Fast-Path (< 500ms), Episodic Memory 0-VRAM, tối ưu streaming | P1 | CTX-02, CTX-03, CTX-05 | TODO |
-| 7 | CTX-07 | Tóm tắt Admin 4A (<= 10s), cache DB, sửa dmin.js, LIMIT /api/admin/overview | P1 | CTX-02, CTX-03 | TODO |
-| 8 | CTX-08 | Xóa 4 hàm legacy, gộp extract_entities(), tinh gọn phản hồi sự cố/ticket (K7) | P2 | CTX-04..CTX-07 | TODO |
-| 9 | CTX-09 | Bộ đánh giá tự động CI K1–K10 (offline + live) | P1 | CTX-08 | TODO |
-| 10 | CTX-10 | Nghiệm thu toàn diện, cập nhật docs DONE, đồng bộ & commit nhánh anh | P2 | CTX-09 | TODO |
+| 1 | `CTX-01` | Cô lập phiên, Fence `2-Strict`, chặn `K9-A4/B4`, sửa `K1-T12`, `InMemoryPostgres` | P0 | — | `DONE` |
+| 2 | `CTX-02` | Bảng `memory_facts` + hậu kiểm số liệu `K10-3b` + cắt ranh giới câu + index DB | P0 | `CTX-01` | `DONE` |
+| 3 | `CTX-03` | `summary_queue.py` không tranh chấp GPU (`1A`), thống nhất model `3b`, sửa Amnesia/Batch/SQL ≤ 7 | P0 | `CTX-01`, `CTX-02` | `DONE` |
+| 4 | `CTX-04` | Lọc `rejected_plans` mọi nhánh SQL (`K4`), sửa sizing/RAM/"rẻ hơn"/`K6-T5` | P1 | `CTX-01` | `DONE` |
+| 5 | `CTX-05` | Slot tracking, state machine `pending_options`, coreference, reset bằng lời | P1 | `CTX-01`, `CTX-04` | `DONE` |
+| 6 | `CTX-06` | Context Recall Fast-Path (`< 500ms`), Episodic Memory 0-VRAM, tối ưu streaming | P1 | `CTX-02`, `CTX-03`, `CTX-05` | `DONE` |
+| 7 | `CTX-07` | Tóm tắt Admin `4A` (`<= 10s`), cache DB, sửa `admin.js`, `LIMIT /api/admin/overview` | P1 | `CTX-02`, `CTX-03` | `DONE` |
+| 8 | `CTX-08` | Xóa 4 hàm legacy, gộp `extract_entities()`, tinh gọn phản hồi sự cố/ticket (`K7`) | P2 | `CTX-04`..`CTX-07` | `DONE` |
+| 9 | `CTX-09` | Bộ đánh giá tự động CI `K1`–`K10` (offline + live) | P1 | `CTX-08` | `DONE` |
+| 10 | `CTX-10` | Nghiệm thu toàn diện, cập nhật docs `DONE`, đồng bộ & commit nhánh `vanh` (`79d48e5`) | P2 | `CTX-09` | `DONE` |
+
+---
+
+## 8. Đánh giá Chuyên sâu V2 (`/boost`) trên Web UI thật (`K1`–`K14`) & Danh sách Ticket (`BST-01` → `BST-08`)
+
+- **Thời điểm thực hiện:** `25/12/2026`
+- **Trạng thái:** **`DONE` 8/8 ticket (`BST-01` → `BST-08`)**
+- **Phạm vi kiểm thử mở rộng:** Chạy trực tiếp trên trình duyệt Chromium headless qua CDP vào `http://127.0.0.1:3001/?chat=open` (toàn bộ `K1`–`K7`, `K9`, `CACHE`), live `/admin` (`K8`), live PostgreSQL `5433` + Ollama `11434` (`RUN_LIVE_DB_TESTS=1`), cùng 4 kịch bản mới từ 2 tài liệu tham chiếu người dùng đính kèm:
+  - **`K11` (Kiến thức VPS 8 trang):** VPS vs Shared Hosting, Managed vs Unmanaged, KVM vs OpenVZ, HDD/SSD/NVMe, nối đa lượt sang bảng giá Cloud VPS dưới 350k, kiểm soát **0% rò rỉ thương hiệu `Vietnix`**.
+  - **`K12` (Kiến thức Email doanh nghiệp 8 trang):** Email doanh nghiệp vs email cá nhân (Gmail), 5 nền tảng phổ biến (Google Workspace, Microsoft Exchange, MDaemon, Zimbra, 168winwin), nối đa lượt sang bảng giá Email Server, **0% `Vietnix`**.
+  - **`K13` (10 nhóm dịch vụ & chống nhận vơ mã gói ngoài):** Kiểm thử mã gói không tồn tại (`GCN-BG-0001`), đa nhóm mở rộng (`Cloud Backup + Cloud Storage`, `Dedicated Server + GPU Server`), và nhóm thứ 10 (`CDN`).
+  - **`K14` (Stress-test quy mô 1.000 gói từ file CSV đính kèm):** Nạp cô lập 1.000 gói (`CLOUD_VPS`..`CDN`, không ghi đè DB production) để đo P50/P95 truy vấn SQL, hỗ trợ 10/10 nhóm dịch vụ và tốc độ hậu kiểm `verify_summary_against_grounded_facts()`.
+
+### 8.1. Các Quyết định Kiến trúc Tự chủ & Lý do lựa chọn
+
+1. **Giữ nguyên 48 gói `service_plans` chính thức của `168winwin` làm SSOT, KHÔNG ghi đè bằng 1.000 dòng CSV `GCN-BG-0001..1000`:**
+   - *Lý do:* File CSV 1.000 dòng dùng mã thương hiệu `GCN-BG-xxxx` và cấu trúc giá khác bảng giá chuẩn `168winwin` (`SSD Cloud VPS A 86k`, `VPS B 180k`, `VPS C 339k`, `VPS D 549k`, `Email Server Mini 320k`, `Colo A - 300 2.1tr`). Ghi đè sẽ vi phạm quy tắc sạch thương hiệu `GCN` (`OPT-02`) và phá vỡ toàn bộ bộ kiểm thử `eval_set.json`, `eval_set_1000.json`, `K1`–`K10`. Thay vào đó, hệ thống dùng file CSV này cho **K14 Stress-test quy mô 1.000 gói trong bộ nhớ cô lập** và tối ưu thuật toán tìm kiếm + hậu kiểm tăng tốc **25–30×** (sẵn sàng mở rộng 1.000+ gói bất cứ lúc nào).
+2. **Không tái nạp nguyên văn file DOCX có chứa thương hiệu `Vietnix`:**
+   - *Lý do:* Kho tri thức `02_Data/raw/gcn_kien_thuc_vps_email_rag.md` đã chuẩn hóa trọn vẹn kiến thức VPS & Email doanh nghiệp từ tài liệu này sang thương hiệu `168winwin` (`0` lần xuất hiện `Vietnix` trong DB và `0` lần rò rỉ trên toàn bộ câu trả lời Web UI). Dùng tài liệu gốc làm nguồn sinh kịch bản đối kháng `K11`–`K12` để kiểm chứng độ bao phủ và độ sạch thương hiệu.
+3. **Sửa lỗi từ nguyên nhân gốc ở Validator/Retriever/Router thay vì dùng prompt dài hay tắt kiểm duyệt:**
+   - *Lý do:* Giữ nguyên độ an toàn M4 Validator (chặn rò rỉ PII, chặn bịa giá, chặn bịa chính sách), nhưng loại bỏ hoàn toàn các dương tính giả (email ví dụ mẫu trong RAG như `tenemail@gmail.com`, giá catalog chính thức bot vừa báo ở lượt trước, ký hiệu RAID `2 x 480GB SSD == 960GB`) và bắt lỗi mâu thuẫn toán học/gói đã từ chối/ký tự tiếng Trung của mô hình nhỏ `qwen2.5:3b`.
+4. **Chuyển xác nhận phiếu thuần túy (`CREATE_SUPPORT_TICKET` / `ESCALATE_TO_HUMAN` không kèm câu hỏi SQL/RAG) sang Deterministic Fast-Path (`< 100ms`):**
+   - *Lý do:* Giảm độ trễ chuyển nhân viên từ `18–33s` xuống `77ms`, loại bỏ hoàn toàn lỗi `qwen2.5:3b` in chuỗi kỹ thuật (`Cần bổ sung liên hệ: False`), xin lại SĐT đã có, hoặc chèn nội dung bán hàng KVM/NVMe giữa sự cố 502.
+
+### 8.2. Bảng tổng hợp 8 Ticket `/boost` (`BST-01` → `BST-08`)
+
+| Thứ tự | Mã ticket | Mức độ | Vấn đề thực tế & Giải pháp đã triển khai | Kiểm chứng | Trạng thái |
+| :---: | :--- | :---: | :--- | :--- | :---: |
+| 1 | `BST-01` | P0 | Sửa dương tính giả `cross_customer_access` (`K12-T1`) khi RAG trích email ví dụ mẫu (`tenemail@gmail.com`) trong `response_validator.py`; vẫn chặn tuyệt đối email khách lạ | Unit + Live Web `K12-T1` (`2,866ms`, PASS) | `DONE` |
+| 2 | `BST-02` | P1 | Sửa `unmet_note_service.py` không short-circuit câu hỏi kiến thức/so sánh (`K11-T1`: *"VPS là gì và khác gì Shared Hosting?"*); vẫn ghi nhận `unmet_service_notes` khi khách hỏi mua/thuê (`K7-T2`) | Unit + Live Web `K11-T1` & `K7-T2` PASS | `DONE` |
+| 3 | `BST-03` | P1 | Chặn mâu thuẫn toán học ngân sách (`K6-T5`, `K11-T4`), thực thi cứng `rejected_plans` trên đầu ra LLM (`K4-T5`) và lọc ký tự CJK/tiếng Trung rò từ `qwen2.5:3b` trong `response_validator.py` | Unit + Live `K4-T5`, `K6-T5`, `K11-T4` PASS | `DONE` |
+| 4 | `BST-04` | P1 | Nâng cấp `retriever.py` (tính `similarity` thật cho nhánh FTS, thêm từ khóa `vat/gtgt/hoa/don/uptime/sao/luu`, top-4 cho câu SLA+backup), hỗ trợ đa nhóm mở rộng SQL (`K13-T3`), cho phép giá catalog đã báo ở lượt trước (`DC` live test) và hỗ trợ ký hiệu RAID `2 x 480GB SSD` | Live `K1-T11` VAT PASS, `K13-T3` `88ms` SQL PASS, Live DB `test_live_hybrid_memory` PASS | `DONE` |
+| 5 | `BST-05` | P1 | Mở rộng regex recall ngân sách theo chủ đề (`K3-T6` → `61ms`, trả đúng `2 trieu` từ `topics['Cloud Server']`) và định tuyến `"có gói nào rẻ hơn không?"` (`K2-T5`) đi thẳng SQL không kéo RAG `promotion.md` | Unit + Live Web `K3-T6` (`61ms`), `K2-T5` PASS | `DONE` |
+| 6 | `BST-06` | P1 | Xác nhận phiếu hỗ trợ (`K1-T12`, `K7-T6`) và chuyển nhân viên (`K7-T7`) thuần túy qua deterministic fast-path (`77–91ms`), hết lỗi xin lại SĐT và hết chèn bán hàng khi gặp sự cố 502 | Unit + Live Web `K1-T12` (`91ms`), `K7-T6` (`77ms`), `K7-T7` (`77ms`) PASS | `DONE` |
+| 7 | `BST-07` | P1 | Tối ưu `O(1)` substring pre-check cho 1.000 gói (`sql_service.py`, `memory_facts.py`, `response_validator.py`): SQL P95 giảm `297.8ms` → **`10.07ms`** (**29.6×**), Verifier `118.3ms` → **`4.81ms`** (**24.6×**); bổ sung nhóm thứ 10 `CDN` và làm rõ mã gói ngoài hệ thống (`K13-T1`: `GCN-BG-0001`, `93ms`) | Unit + `K14` 1.000-plan benchmark + Live Web `K13-T1` (`93ms`) PASS | `DONE` |
+| 8 | `BST-08` | P1 | Chuẩn hóa `TIEN_DO_CONG_VIEC.md` & `project-todo-reminder.md`, chạy nghiệm thu 100% **150/150 tests (`RUN_LIVE_DB_TESTS=1`)**, CI `K1`–`K10` (Offline 10/10 + Live 4/4), Live Web UI `K1`–`K14` và đồng bộ Git nhánh `vanh` | 150/150 tests PASS, Live Web + Git `vanh` sạch | `DONE` |

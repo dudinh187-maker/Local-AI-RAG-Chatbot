@@ -832,6 +832,38 @@ def _handle_deterministic_fast_path(
             f"{bullet_slots}"
         )
 
+    # BST-06 (K1-T12, K7-T6, K7-T7): Pure ticket creation / human escalation without SQL/RAG inquiry
+    # returns a crisp, empathetic deterministic confirmation (<50ms) with zero LLM hallucinations.
+    action_status = getattr(decision, "action_status", None) or {}
+    if (
+        action in ("create_support_ticket", "escalate_to_human")
+        and action_status.get("persisted")
+        and not getattr(decision, "needs_sql", False)
+        and not getattr(decision, "needs_rag", False)
+    ):
+        ticket_code = action_status.get("ticketCode") or ""
+        phone = getattr(ctx, "phone", None)
+        email = getattr(ctx, "email", None)
+        contact_bits = [x for x in (phone, email) if x]
+        contact_str = f" qua liên hệ **{' / '.join(contact_bits)}**" if contact_bits else ""
+        if action == "escalate_to_human":
+            reply = (
+                f"Đã chuyển tiếp yêu cầu của bạn đến bộ phận CSKH / Kỹ thuật trực tiếp của 168winwin "
+                f"(Mã phiếu ưu tiên: **{ticket_code}**)."
+            )
+            if contact_bits:
+                reply += f" Chuyên viên kỹ thuật sẽ liên hệ trực tiếp với bạn{contact_str} trong thời gian sớm nhất."
+            else:
+                reply += " Bạn vui lòng để lại SĐT hoặc email để nhân viên 168winwin liên hệ hỗ trợ trực tiếp ngay nhé."
+            return reply
+
+        reply = f"Đã ghi nhận phiếu hỗ trợ/tư vấn của bạn với mã phiếu **{ticket_code}**."
+        if contact_bits:
+            reply += f" Đội ngũ 168winwin đã lưu thông tin{contact_str} và sẽ liên hệ hỗ trợ bạn trong thời gian sớm nhất."
+        elif action_status.get("requiresContact"):
+            reply += " Bạn vui lòng để lại SĐT hoặc email để kỹ thuật viên 168winwin liên hệ hỗ trợ bạn nhanh nhất nhé."
+        return reply
+
     return None
 
 
@@ -882,6 +914,22 @@ def _build_deterministic_context_recall_reply(message: str, ctx: CustomerContext
         n_users = wl_users.get("numeric_value")
         u_str = f"{int(n_users)} người dùng đồng thời" if n_users is not None else str(wl_users.get("fact_value"))
         return f"Bạn đã nêu nhu cầu ban đầu là chạy website WordPress cho khoảng **{u_str}**."
+
+    # BST-05 (K3-T6): Topic-specific budget recall ("Quay lại Cloud Server lúc nãy, ngân sách tôi báo là bao nhiêu?")
+    if re.search(r"\bngan\s+sach\b", norm):
+        from backend.core.context_manager import extract_all_services
+
+        asked_svcs = extract_all_services(message)
+        topics = getattr(ctx, "topics", None) or {}
+        for svc in asked_svcs:
+            t_state = topics.get(svc)
+            if t_state is not None:
+                tb = getattr(t_state, "budget_text", UNKNOWN_VALUE) or UNKNOWN_VALUE
+                tv = getattr(t_state, "budget_vnd", None)
+                if tb != UNKNOWN_VALUE:
+                    return f"Ngân sách bạn đã báo cho dịch vụ **{svc}** lúc trước là **{tb}**."
+                if tv is not None:
+                    return f"Ngân sách bạn đã báo cho dịch vụ **{svc}** lúc trước là **{format_vnd(tv)} ₫/tháng**."
 
     # Build comprehensive grounded recap
     parts: list[str] = []
@@ -982,6 +1030,16 @@ def _build_deterministic_fallback(
                 intro = "Thông số kỹ thuật các gói khớp yêu cầu trong CSDL:"
             else:
                 intro = "Các gói dịch vụ phù hợp trong hệ thống 168winwin:"
+            # BST-07 (K13-T1): Clarify when customer references an external/unlisted plan code (e.g., GCN-BG-0001)
+            unlisted_m = re.search(r"\b((?:GCN|WWN)-BG-\d{3,6})\b", message or "", re.IGNORECASE)
+            if unlisted_m:
+                asked_code = unlisted_m.group(1).upper()
+                present_codes = {str(p.get("plan_code") or "").upper() for p in sql_plans}
+                if asked_code not in present_codes:
+                    intro = (
+                        f"Mã gói **{asked_code}** hiện không nằm trong bảng giá chính thức của **168winwin**. "
+                        "Bạn có thể tham khảo các gói dịch vụ chính thức tương đương hiện có tại 168winwin:"
+                    )
             lines = [intro] + [format_plan_line(p) for p in sql_plans[:6]]
             parts.append("\n".join(lines))
 

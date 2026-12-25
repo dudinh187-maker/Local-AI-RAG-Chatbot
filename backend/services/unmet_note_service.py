@@ -88,6 +88,12 @@ _TECH_CONSULTATION_REGION_RE = re.compile(
 _TECH_CONSULTATION_REGION_RAW_RE = re.compile(
     r"\bhay\s+(?:nhật(?:\s+bản)?|mỹ|châu\s+âu)\b"
 )
+_EDUCATIONAL_CONCEPT_RE = re.compile(
+    r"\b(la\s+gi|khac\s+gi|khac\s+nhau|so\s+sanh|phan\s+biet|uu\s+nhuoc\s+diem|nguyen\s+ly)\b"
+)
+_PURCHASE_OR_AVAILABILITY_CUE_RE = re.compile(
+    r"\b(ben\s+ban\s+co|co\s+ban|co\s+cung\s+cap|co\s+cho\s+thue|muon\s+(?:thue|mua|dung|dang\s+ky)|thue|mua|bang\s+gia|gia\s+re|thi\s+sao)\b"
+)
 
 
 def _now_iso() -> str:
@@ -158,7 +164,11 @@ def detect_unmet_request(
                 }
 
     # 2. Unsupported IT product outside the 4 core categories (only when asking to buy/use as 168winwin service)
-    if not is_tech_consult_region:
+    # BST-02: Do NOT short-circuit pure educational/comparison questions (e.g., "VPS là gì và khác gì với Shared Hosting?")
+    is_educational_concept = bool(_EDUCATIONAL_CONCEPT_RE.search(norm)) and not bool(
+        _PURCHASE_OR_AVAILABILITY_CUE_RE.search(norm)
+    )
+    if not is_tech_consult_region and not is_educational_concept:
         for pat, svc_label in _UNSUPPORTED_SERVICE_PATTERNS:
             if pat.search(norm):
                 return {

@@ -30,12 +30,17 @@ _VI_STOPWORDS: frozenset[str] = frozenset(
 )
 _KEY_TECH_TERMS: frozenset[str] = frozenset(
     {
-        "spf", "dkim", "ptr", "ceph", "openstack", "kvm", "nvme", "ssd", "sla", "uptime",
-        "a100", "gpu", "vgpu", "cdn", "streaming", "hls", "dash", "rtmp", "quic",
-        "singapore", "global", "dedicated", "storage", "backup", "tier", "colocation",
+        "spf", "dkim", "ptr", "ceph", "openstack", "kvm", "openvz", "nvme", "ssd", "hdd",
+        "sla", "uptime", "a100", "gpu", "vgpu", "cdn", "streaming", "hls", "dash", "rtmp", "quic",
+        "singapore", "global", "dedicated", "storage", "backup", "sao", "luu", "tier", "colocation",
         "email", "spam", "ssl", "tls", "ddos", "firewall", "migration", "khuyen", "mai",
         "hoan", "tien", "huy", "datacenter", "rack", "bandwidth", "vps", "cloud",
+        "vat", "gtgt", "hoa", "don", "hop", "dong", "thanh", "toan",
+        "managed", "unmanaged", "zimbra", "exchange", "mdaemon", "workspace",
     }
+)
+_POLICY_CORE_TOKENS: frozenset[str] = frozenset(
+    {"vat", "gtgt", "hoa", "don", "uptime", "sla", "backup", "sao", "luu", "hoan", "tien", "hop", "dong"}
 )
 
 
@@ -147,6 +152,12 @@ def retrieve(question: str, include_draft: bool = False, top_k: int | None = Non
         raise ValueError("Câu hỏi không được để trống.")
 
     effective_top_k = top_k if top_k and top_k > 0 else TOP_K
+    # BST-04: Multi-aspect policy queries (e.g. "SLA uptime và sao lưu backup") need 4 chunks so both topics fit
+    _norm_q_for_k = strip_vietnamese_tones(question).lower()
+    if top_k is None and (
+        (("uptime" in _norm_q_for_k or "sla" in _norm_q_for_k) and ("backup" in _norm_q_for_k or "sao luu" in _norm_q_for_k))
+    ):
+        effective_top_k = max(effective_top_k, 4)
     candidate_k = max(effective_top_k * 3, 10)
     rag_cache_key = (
         f"rag:{_normalize_cache_key(question)}|{int(include_draft)}|{effective_top_k}"
@@ -167,7 +178,14 @@ def retrieve(question: str, include_draft: bool = False, top_k: int | None = Non
     if len(question_embedding) != 1024:
         raise ValueError("Embedding câu hỏi không có 1024 chiều.")
 
-    query_tokens = _tokenize_for_lexical(question)
+    # Strip synthetic parenthetical context suffix when the core question asks a policy/billing topic
+    # so tokens like "vat" or "uptime" are not diluted by appended "(Dịch vụ: Cloud VPS; ...)"
+    core_question = re.sub(r"\s*\((?:Dịch vụ|Gói tham chiếu|Ngữ cảnh|Khách)[^)]*\)\s*$", "", question).strip()
+    core_tokens = _tokenize_for_lexical(core_question) if core_question else []
+    if core_tokens and any(t in _POLICY_CORE_TOKENS for t in core_tokens):
+        query_tokens = core_tokens
+    else:
+        query_tokens = _tokenize_for_lexical(question)
     dense_results: list[dict] = []
     lexical_results: list[dict] = []
 
@@ -220,7 +238,12 @@ def retrieve(question: str, include_draft: bool = False, top_k: int | None = Non
 
             # Optional PostgreSQL Full-Text Search branch (gracefully skipped on minimal dummy cursors)
             if query_tokens:
-                fts_query_str = " | ".join(dict.fromkeys(query_tokens[:10]))
+                # Prioritize high-signal technical/policy terms first in FTS query
+                prioritized_tokens = sorted(
+                    dict.fromkeys(query_tokens),
+                    key=lambda t: (0 if t in _POLICY_CORE_TOKENS else (1 if t in _KEY_TECH_TERMS else 2)),
+                )
+                fts_query_str = " | ".join(prioritized_tokens[:10])
                 try:
                     with conn.cursor() as cur:
                         cur.execute(
@@ -234,7 +257,11 @@ def retrieve(question: str, include_draft: bool = False, top_k: int | None = Non
                                 ts_rank_cd(
                                     to_tsvector('simple', COALESCE(rc.search_text_norm, rc.chunk_content)),
                                     to_tsquery('simple', %s)
-                                ) AS fts_rank
+                                ) AS fts_rank,
+                                CASE WHEN rc.embedding IS NOT NULL
+                                     THEN 1 - (rc.embedding <=> %s::vector)
+                                     ELSE 0.0
+                                END AS similarity
                             FROM rag_chunks rc
                             JOIN rag_documents rd
                                 ON rc.document_id = rd.document_id
@@ -245,13 +272,14 @@ def retrieve(question: str, include_draft: bool = False, top_k: int | None = Non
                             ORDER BY fts_rank DESC
                             LIMIT %s;
                             """,
-                            (fts_query_str, include_draft, fts_query_str, candidate_k),
+                            (fts_query_str, Vector(question_embedding), include_draft, fts_query_str, candidate_k),
                         )
                         fts_rows = cur.fetchall()
                     sim_map = {r["chunk_id"]: r["similarity"] for r in dense_results}
                     for row in fts_rows:
                         cid = row[0]
                         _, hits = _lexical_score(query_tokens, row[4], row[1])
+                        row_sim = round(float(row[6]), 4) if len(row) > 6 and row[6] is not None else sim_map.get(cid, 0.0)
                         lexical_results.append(
                             {
                                 "chunk_id": cid,
@@ -259,7 +287,7 @@ def retrieve(question: str, include_draft: bool = False, top_k: int | None = Non
                                 "chunk_index": row[2],
                                 "source_page": row[3],
                                 "text": row[4],
-                                "similarity": sim_map.get(cid, 0.0),
+                                "similarity": max(row_sim, sim_map.get(cid, 0.0)),
                                 "_lex_hits": hits,
                             }
                         )

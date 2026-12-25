@@ -131,23 +131,34 @@ _SERVICE_CATEGORIES = (
     "DEDICATED_SERVER",
     "CLOUD_STORAGE",
     "CLOUD_BACKUP",
+    "CDN",
 )
 
 
-def _detect_extended_category(norm_str: str) -> str | None:
+def _detect_all_extended_categories(norm_str: str) -> list[str]:
+    cats: list[str] = []
     if re.search(r"\bgpu\s*server\b", norm_str):
-        return "GPU_SERVER"
-    if re.search(r"\b(?:cloud\s*gpu|vps\s*gpu|thue\s+gpu|gpu)\b", norm_str):
-        return "CLOUD_GPU"
+        cats.append("GPU_SERVER")
+    if re.search(r"\b(?:cloud\s*gpu|vps\s*gpu|thue\s+gpu)\b", norm_str) or (
+        re.search(r"\bgpu\b", norm_str) and "GPU_SERVER" not in cats
+    ):
+        cats.append("CLOUD_GPU")
     if re.search(r"\b(?:dedicated\s*server|may\s+chu\s+vat\s+ly)\b", norm_str):
-        return "DEDICATED_SERVER"
+        cats.append("DEDICATED_SERVER")
     if re.search(r"\bcloud\s*storage\b", norm_str):
-        return "CLOUD_STORAGE"
+        cats.append("CLOUD_STORAGE")
     if re.search(r"\bcloud\s*backup\b", norm_str):
-        return "CLOUD_BACKUP"
+        cats.append("CLOUD_BACKUP")
+    if re.search(r"\b(?:cdn|streaming)\b", norm_str) and "vps" not in norm_str and "cloud server" not in norm_str:
+        cats.append("CDN")
     if re.search(r"\b(?:vps\s*global|cloud\s*vps\s*global|(?:cloud\s*vps|vps|may\s+chu\s+ao)\s+(?:o\s+|tai\s+|ben\s+|dat\s+tai\s+|khu\s+vuc\s+)?(?:singapore|sing|quoc\s*te))\b", norm_str):
-        return "CLOUD_VPS"
-    return None
+        cats.append("CLOUD_VPS")
+    return cats
+
+
+def _detect_extended_category(norm_str: str) -> str | None:
+    cats = _detect_all_extended_categories(norm_str)
+    return cats[0] if cats else None
 
 
 def _normalize_category(category: str | None) -> str | None:
@@ -282,18 +293,18 @@ def try_query_service_plans_sql(question: str, effective_query: str | None = Non
         key=lambda r: (r.get("price_vnd") is None, r.get("price_vnd") or 0),
     )
 
-    # A. Tra cứu tên gói hoặc mã gói cụ thể (hỗ trợ 1 hoặc nhiều gói để so sánh)
+    # A. Tra cứu tên gói hoặc mã gói cụ thể (hỗ trợ 1 hoặc nhiều gói để so sánh; pre-check substring O(1) cho quy mô 1.000+ gói)
     def find_plans(target_str: str) -> list[dict]:
         found = []
         for p in all_plans:
             p_norm = strip_vietnamese_tones(p["plan_name"])
-            code_space = strip_vietnamese_tones(p["plan_code"]).replace("_", " ")
             code_raw = strip_vietnamese_tones(p["plan_code"])
-            if (
-                _has_whole_phrase(target_str, p_norm)
-                or (len(code_space) >= 4 and _has_whole_phrase(target_str, code_space))
-                or (len(code_raw) >= 4 and _has_whole_phrase(target_str, code_raw))
-            ):
+            code_space = code_raw.replace("_", " ")
+            if p_norm in target_str and _has_whole_phrase(target_str, p_norm):
+                found.append(p)
+            elif len(code_space) >= 4 and code_space in target_str and _has_whole_phrase(target_str, code_space):
+                found.append(p)
+            elif len(code_raw) >= 4 and code_raw in target_str and _has_whole_phrase(target_str, code_raw):
                 found.append(p)
         return found
 
@@ -366,34 +377,43 @@ def try_query_service_plans_sql(question: str, effective_query: str | None = Non
             ],
         }
 
-    # A2. Các dịch vụ mở rộng (Cloud GPU, VPS Global/Singapore, Dedicated, Storage, Backup):
-    # Nếu DB có bản ghi thuộc nhóm mở rộng thì trả SQL; ngược lại nhường RAG (bộ 20 gói cơ bản).
-    ext_cat = _detect_extended_category(norm) or (_detect_extended_category(context_norm) if context_norm != norm else None)
-    if ext_cat and _is_rag_only_service_query(norm):
-        ext_rows = [
-            p
-            for p in all_plans
-            if p["service_category"] == ext_cat
-            and (
-                ext_cat != "CLOUD_VPS"
-                or "global" in strip_vietnamese_tones(p.get("plan_name") or "")
-                or "singapore" in strip_vietnamese_tones(p.get("service_details") or "")
-            )
-        ]
-        if ext_rows and re.search(r"\b(gia|bang\s*gia|bao\s*nhieu|goi|cau\s*hinh|thong\s*so|duoi|so\s*sanh)\b", norm):
+    # A2. Các dịch vụ mở rộng (Cloud GPU, GPU Server, VPS Global/Singapore, Dedicated, Storage, Backup, CDN):
+    # Hỗ trợ cả truy vấn đa nhóm (VD: "Dedicated Server và GPU Server"); tự động nhường RAG nếu DB không có gói thuộc nhóm đó.
+    ext_cats = _detect_all_extended_categories(norm) or (
+        _detect_all_extended_categories(context_norm) if context_norm != norm else []
+    )
+    if ext_cats and _is_rag_only_service_query(norm):
+        ext_rows: list[dict] = []
+        per_cat_limit = 6 if len(ext_cats) == 1 else 3
+        for ec in ext_cats:
+            ec_rows = [
+                p
+                for p in all_plans
+                if p["service_category"] == ec
+                and (
+                    ec != "CLOUD_VPS"
+                    or "global" in strip_vietnamese_tones(p.get("plan_name") or "")
+                    or "singapore" in strip_vietnamese_tones(p.get("service_details") or "")
+                )
+            ]
+            ext_rows.extend(ec_rows[:per_cat_limit])
+        if ext_rows and re.search(r"\b(gia|bang\s*gia|bao\s*nhieu|goi|cau\s*hinh|thong\s*so|duoi|so\s*sanh|xem)\b", norm):
+            cat_title = " & ".join(ec.replace("_", " ") for ec in ext_cats)
+            pages = sorted({p["source_page"] for p in ext_rows})
             return {
                 "matched": True,
                 "intentType": "SQL_PRICING",
                 "planCount": len(ext_rows),
                 "plans": [dict(p) for p in ext_rows[:6]],
-                "answer": f"Bảng giá {ext_cat.replace('_', ' ')} hiện hành trong CSDL ({len(ext_rows)} gói):\n"
+                "answer": f"Bảng giá {cat_title} hiện hành trong CSDL ({len(ext_rows)} gói tiêu biểu):\n"
                 + "\n".join(format_plan_line(p) for p in ext_rows[:6]),
                 "sources": [
                     {
                         "file_name": "service_plans (SQL) · bang_gia_cloud_vps.pdf",
-                        "source_page": ext_rows[0]["source_page"],
+                        "source_page": pg,
                         "similarity": 0.96,
                     }
+                    for pg in pages
                 ],
             }
         return {"matched": False}

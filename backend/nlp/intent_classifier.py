@@ -87,7 +87,7 @@ _INTENT_PATTERNS: dict[IntentType, list[tuple[re.Pattern[str], float]]] = {
     ],
     IntentType.CONSULTATION: [
         (re.compile(r"\b(tu van|chon goi nao|nen chon|phu hop|goi y|de xuat|dung cho|chay web|chay app|nen dung|tuong ung|co chay duoc khong|chay duoc|chay tool|vps nao|server nao|nen dat|chot giup|muon lap dat|can lap dat)\b"), 0.65),
-        (re.compile(r"\b(can tim|can thue|muon thue|nhu cau|muc dich|do an|san pham|luot truy cap|luong truy cap|phan mem quan ly|quan ly nhan vien)\b"), 0.35),
+        (re.compile(r"\b(can tim|can thue|muon thue|nhu cau|muc dich|do an|san pham|luot truy cap|luong truy cap|phan mem quan ly|quan ly nhan vien|dung he thong|lam viec tu xa)\b"), 0.35),
         (re.compile(r"\b(odoo|erp|crm|magento|thuong mai dien tu|ecommerce|wordpress|woocommerce|ollama|docker|kubernetes|k8s|mt4|mt5|minecraft|n8n|workflow|sql server|postgresql|postgres|mysql|redis|nginx|react|node\.?js|python|github actions|chatbot|gemini|rag|database|cdn|replication|webhook|plugin|asp\.net|7b|8b|\d+\s*(?:user|ccu|nguoi dung|nguoi choi|truy cap cung luc|tai khoan giao dich))\b"), 0.50),
     ],
     IntentType.COMPARISON: [

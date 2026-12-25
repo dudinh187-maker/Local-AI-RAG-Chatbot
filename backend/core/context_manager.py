@@ -181,7 +181,7 @@ _RECALL_OR_VERIFICATION_PROBE_RE = re.compile(
     r"ban\s+(?:con\s+)?nho\s+khong|"
     r"(?:toi|minh|em)\s+dang\s+quan\s+tam\s+dich\s+vu\s+gi|"
     r"(?:toi|minh|em)\s+muon\s+dat\s+o\s+dau\s+va\s+ngan\s+sach|"
-    r"ngan\s+sach\s+(?:hien\s+tai|cua\s+(?:toi|minh|em)|luc\s+nay)\s+(?:la\s+)?bao\s+nhieu"
+    r"ngan\s+sach\s+(?:hien\s+tai|cua\s+(?:toi|minh|em)|luc\s+nay|(?:toi|minh|em)\s+(?:bao|neu|noi|dat))\s+(?:la\s+)?bao\s+nhieu"
     r")\b"
 )
 _EXPLICIT_STATE_UPDATE_RE = re.compile(

@@ -457,7 +457,7 @@ class DialogueManager:
         has_th19_incident = has_th19_outage_signal and has_th19_urgent_ctx
 
         if has_ticket_cue or has_contact_capture or has_th18_incident or has_th19_incident or has_th20_incident:
-            # CTX-08 (K7-T4/T6): Don't attach unrelated VPS pricing tables during incident reports or ticket phone capture
+            # CTX-08 / BST-06 (K1-T12, K7-T4/T6): Don't attach unrelated VPS pricing or RAG docs on pure ticket/phone capture
             in_incident_ctx = (
                 has_th18_incident
                 or has_th19_incident
@@ -469,18 +469,36 @@ class DialogueManager:
                     )
                 )
             )
-            explicit_pricing_ask = bool(explicit_plans_in_msg) or _matches_any(_PRICE_SPEC_CUE_RE, raw_norm, norm_text)
-            if in_incident_ctx and not explicit_pricing_ask:
-                co_sql = False
-            else:
-                co_sql = _has_sql_inquiry_cues(clean_msg, raw_norm, norm_text, intent, entities, ctx, explicit_plans, services_in_msg)
-            co_rag = (
-                _has_rag_inquiry_cues(raw_norm, norm_text, intent)
-                or _matches_any(_URGENT_CUE_RE, raw_norm, norm_text)
-                or has_th18_incident
-                or has_th19_incident
-                or has_th20_incident
+            explicit_pricing_ask = (
+                bool(explicit_plans_in_msg)
+                or _matches_any(_PRICE_SPEC_CUE_RE, raw_norm, norm_text)
+                or parse_vietnamese_budget(clean_msg) is not None
             )
+            is_pure_ticket_or_phone_followup = (
+                (has_ticket_cue or has_contact_capture)
+                and not explicit_pricing_ask
+                and not services_in_msg
+                and not has_th18_incident
+                and not has_th19_incident
+                and not has_th20_incident
+                and not _matches_any(_TECH_SYMPTOM_RE, raw_norm, raw_norm_clean, norm_text)
+                and not _matches_any(_TECH_RAG_QUESTION_RE, raw_norm, norm_text)
+            )
+            if is_pure_ticket_or_phone_followup:
+                co_sql = False
+                co_rag = False
+            else:
+                if in_incident_ctx and not explicit_pricing_ask:
+                    co_sql = False
+                else:
+                    co_sql = _has_sql_inquiry_cues(clean_msg, raw_norm, norm_text, intent, entities, ctx, explicit_plans, services_in_msg)
+                co_rag = (
+                    _has_rag_inquiry_cues(raw_norm, norm_text, intent)
+                    or _matches_any(_URGENT_CUE_RE, raw_norm, norm_text)
+                    or has_th18_incident
+                    or has_th19_incident
+                    or has_th20_incident
+                )
             reason = (
                 "Ghi nhận phiếu hỗ trợ sự cố khẩn cấp / khiếu nại (không cam kết ETA khi chưa kiểm tra thực tế)."
                 if (has_th18_incident or has_th19_incident or has_th20_incident)
@@ -721,7 +739,32 @@ class DialogueManager:
                 and not is_consult_family_primary
             )
         )
-        if (is_sql_intent or (is_budget_or_plan_query and not is_consult_family_primary)) and not is_tech_rag_only and not is_competitor_cmp:
+        is_relative_price_alt = bool(
+            re.search(r"\b(re\s+hon|thap\s+hon|tiet\s+kiem\s+hon|manh\s+hon|cao\s+hon)\b", raw_norm)
+            and not _matches_any(_EXTRA_RAG_WITH_SQL_RE, raw_norm, norm_text)
+            and not _matches_any(_TECH_RAG_QUESTION_RE, raw_norm, norm_text)
+        )
+        is_multi_ext_plan_list = bool(
+            re.search(r"\b(xem\s+cac\s+goi|cac\s+goi|bang\s*gia|gia\s+cac\s+goi)\b", raw_norm)
+            and len(services_in_msg) >= 2
+            and not _matches_any(
+                re.compile(r"\b(khac\s+gi|uptime|sla|spf|dkim|hoan\s+tien|chinh\s+sach|khuyen\s+mai|uu\s+dai)\b"),
+                raw_norm,
+                norm_text,
+            )
+        )
+        if (
+            is_multi_ext_plan_list
+            or (
+                (
+                    is_sql_intent
+                    or is_relative_price_alt
+                    or (is_budget_or_plan_query and not is_consult_family_primary)
+                )
+                and not is_tech_rag_only
+                and not is_competitor_cmp
+            )
+        ):
             has_non_sql_intent = any(
                 i not in (IntentType.PRICING_INQUIRY, IntentType.SPEC_INQUIRY, IntentType.SERVICE_DISCOVERY)
                 for i in intent.intents
@@ -729,10 +772,16 @@ class DialogueManager:
             has_rag_only_service = any(s in _RAG_ONLY_SERVICES for s in target_services) or (
                 not target_services and ctx.active_service in _RAG_ONLY_SERVICES
             )
+            # BST-04/BST-05: Keep pure relative-price ("rẻ hơn") and pure extended plan listing SQL-first
+            # (chat_service automatically falls back to RAG when SQL returns 0 rows!)
             needs_extra_rag = (
-                _matches_any(_EXTRA_RAG_WITH_SQL_RE, raw_norm, norm_text)
-                or has_non_sql_intent
-                or has_rag_only_service
+                False
+                if (is_relative_price_alt or is_multi_ext_plan_list)
+                else (
+                    _matches_any(_EXTRA_RAG_WITH_SQL_RE, raw_norm, norm_text)
+                    or has_non_sql_intent
+                    or has_rag_only_service
+                )
             )
             return DialogueDecision(
                 action=DialogueAction.QUERY_DATABASE,
