@@ -299,6 +299,51 @@ def try_query_service_plans_sql(question: str, effective_query: str | None = Non
 
     matched_plans = find_plans(norm) or (find_plans(context_norm) if context_norm != norm else [])
     if matched_plans:
+        # CTX-04 (K2-T5): If user asks for a cheaper/stronger alternative relative to the referenced plan(s),
+        # return OTHER plans in the same category with strictly lower/higher price_vnd instead of repeating ref_plan.
+        wants_cheaper = bool(re.search(r"\b(re\s+hon|thap\s+hon|tiet\s+kiem\s+hon)\b", norm))
+        wants_higher = bool(re.search(r"\b(manh\s+hon|cao\s+hon|dat\s+hon|nang\s+cap\s+hon|cau\s+hinh\s+cao\s+hon)\b", norm))
+        if (wants_cheaper or wants_higher) and len(matched_plans) == 1 and matched_plans[0].get("price_vnd") is not None:
+            ref_plan = matched_plans[0]
+            ref_price = int(ref_plan["price_vnd"])
+            ref_cat = ref_plan["service_category"]
+            if wants_cheaper:
+                alts = [
+                    p for p in all_plans
+                    if p["service_category"] == ref_cat
+                    and p.get("price_vnd") is not None
+                    and int(p["price_vnd"]) < ref_price
+                    and p["plan_code"] != ref_plan["plan_code"]
+                ]
+                alts.sort(key=lambda x: -int(x["price_vnd"]))
+                label = f"các gói {ref_cat.replace('_', ' ')} rẻ hơn {ref_plan['plan_name']} ({format_vnd(ref_price)} ₫/tháng)"
+            else:
+                alts = [
+                    p for p in all_plans
+                    if p["service_category"] == ref_cat
+                    and p.get("price_vnd") is not None
+                    and int(p["price_vnd"]) > ref_price
+                    and p["plan_code"] != ref_plan["plan_code"]
+                ]
+                alts.sort(key=lambda x: int(x["price_vnd"]))
+                label = f"các gói {ref_cat.replace('_', ' ')} cao hơn {ref_plan['plan_name']} ({format_vnd(ref_price)} ₫/tháng)"
+            if alts:
+                pages = sorted({p["source_page"] for p in alts[:4]})
+                return {
+                    "matched": True,
+                    "intentType": "SQL_PRICING",
+                    "planCount": len(alts[:4]),
+                    "plans": [dict(p) for p in alts[:4]],
+                    "answer": f"Danh sách {label}:\n" + "\n".join(format_plan_line(p) for p in alts[:4]),
+                    "sources": [
+                        {
+                            "file_name": "service_plans (SQL) · bang_gia_cloud_vps.pdf",
+                            "source_page": pg,
+                            "similarity": 0.99,
+                        }
+                        for pg in pages
+                    ],
+                }
         pages = sorted({p["source_page"] for p in matched_plans})
         header = (
             "Thông tin các gói dịch vụ từ CSDL:"
@@ -388,7 +433,10 @@ def try_query_service_plans_sql(question: str, effective_query: str | None = Non
                 ],
             }
 
-    # C. Tư vấn cấu hình theo tải người dùng đồng thời (Test #13)
+    category = _detect_category(norm)
+    effective_category = category or (_detect_category(context_norm) if context_norm != norm else None)
+
+    # C. Tư vấn cấu hình theo tải người dùng đồng thời (Test #13 & CTX-04 K1-T2)
     user_load = re.search(r"(\d+)\s*(?:nguoi\s*dung|user|ccu|truy\s*cap\s*cung\s*luc)", norm)
     if user_load:
         users = int(user_load.group(1))
@@ -401,11 +449,24 @@ def try_query_service_plans_sql(question: str, effective_query: str | None = Non
         else:
             min_cpu, max_cpu = 2, 6
 
+        # Respect explicit/effective service_category first (e.g., Cloud VPS must stay Cloud VPS if available)
+        cat_candidates = [p for p in all_plans if not effective_category or p["service_category"] == effective_category]
         rec_rows = [
             p
-            for p in all_plans
+            for p in cat_candidates
             if p.get("vcpu") is not None and min_cpu <= int(p["vcpu"]) <= max_cpu
         ][:3]
+        if not rec_rows and effective_category and cat_candidates:
+            # Pick highest-vCPU plans within the requested category instead of switching category silently
+            sized_cat = [p for p in cat_candidates if p.get("vcpu") is not None]
+            sized_cat.sort(key=lambda p: (-int(p["vcpu"]), int(p.get("price_vnd") or 0)))
+            rec_rows = sized_cat[:3]
+        if not rec_rows:
+            rec_rows = [
+                p
+                for p in all_plans
+                if p.get("vcpu") is not None and min_cpu <= int(p["vcpu"]) <= max_cpu
+            ][:3]
         if rec_rows:
             return {
                 "matched": True,
@@ -414,7 +475,7 @@ def try_query_service_plans_sql(question: str, effective_query: str | None = Non
                 "plans": [dict(p) for p in rec_rows],
                 "answer": (
                     f"Với tải khoảng {format_vnd(users)} người dùng đồng thời, các gói cấu hình "
-                    f"{min_cpu}–{max_cpu} vCPU phù hợp trong CSDL:\n"
+                    f"phù hợp trong CSDL:\n"
                     + "\n".join(format_plan_line(p) for p in rec_rows)
                 ),
                 "sources": [
@@ -426,29 +487,59 @@ def try_query_service_plans_sql(question: str, effective_query: str | None = Non
                 ],
             }
 
-    category = _detect_category(norm)
-    effective_category = category or (_detect_category(context_norm) if context_norm != norm else None)
-
-    # D. Tra cứu theo số nhân vCPU hoặc dung lượng RAM
-    cpu_match = re.search(r"(\d+)\s*(?:cores?|vcpu|nhan\s*cpu)", norm)
-    ram_match = re.search(r"(\d+(?:[.,]\d+)?)\s*gb\s*ram", norm)
+    # D. Tra cứu theo số nhân vCPU hoặc dung lượng RAM (CTX-04 K1-T6 / K4-T6: hỗ trợ cả 2 trật tự VN)
+    cpu_match = (
+        re.search(r"(\d+)\s*(?:cores?|vcpu|nhan\s*cpu)", norm)
+        or re.search(r"\b(?:vcpu|cpu|core|nhan)\s*(?:len|xuong|khoang|tam|toi\s*thieu|tu|la|thanh|>=|=|:)?\s*(\d+)\b", norm)
+    )
+    ram_match = (
+        re.search(r"(\d+(?:[.,]\d+)?)\s*(?:gb|g)\s*ram", norm)
+        or re.search(r"\bram\s*(?:len|xuong|khoang|tam|toi\s*thieu|tu|la|thanh|>=|=|:)?\s*(\d+(?:[.,]\d+)?)\s*(?:gb|g)\b", norm)
+    )
     if cpu_match or ram_match:
         cores = int(cpu_match.group(1)) if cpu_match else None
         ram_gb = float(ram_match.group(1).replace(",", ".")) if ram_match else None
+
+        def _ram_total(plan: dict) -> float:
+            return float(plan.get("ram_base_gb") or 0) + float(plan.get("ram_bonus_gb") or 0)
+
         filtered = [
             p
             for p in all_plans
             if (not effective_category or p["service_category"] == effective_category)
             and (cores is None or p.get("vcpu") == cores)
-            and (ram_gb is None or float(p.get("ram_base_gb") or 0) >= ram_gb)
+            and (ram_gb is None or _ram_total(p) >= ram_gb)
         ]
+        note_prefix = ""
+        if not filtered and effective_category and ram_gb is not None:
+            # Never dump a 1GB VPS when the user explicitly asked for 8GB RAM!
+            cross_cat = [
+                p for p in all_plans
+                if (cores is None or p.get("vcpu") == cores)
+                and _ram_total(p) >= ram_gb
+            ]
+            if cross_cat:
+                filtered = cross_cat
+                note_prefix = (
+                    f"Nhóm {effective_category.replace('_', ' ')} hiện chưa có gói đạt tối thiểu "
+                    f"{ram_gb:g}GB RAM. Bạn có thể tham khảo các gói máy chủ khác đáp ứng mức RAM này:\n"
+                )
+            else:
+                return {
+                    "matched": True,
+                    "intentType": "SQL_PRICING",
+                    "planCount": 0,
+                    "plans": [],
+                    "answer": f"Hiện tại chưa tìm thấy gói cấu hình sẵn nào đạt tối thiểu {ram_gb:g}GB RAM trong bảng giá chuẩn. Vui lòng liên hệ để được tư vấn nâng cấp tùy chỉnh.",
+                    "sources": [],
+                }
         if filtered:
             return {
                 "matched": True,
                 "intentType": "SQL_PRICING",
                 "planCount": len(filtered),
                 "plans": [dict(p) for p in filtered],
-                "answer": "Các gói máy chủ khớp cấu hình trong CSDL:\n"
+                "answer": (note_prefix or "Các gói máy chủ khớp cấu hình trong CSDL:\n")
                 + "\n".join(format_plan_line(p) for p in filtered[:6]),
                 "sources": [
                     {

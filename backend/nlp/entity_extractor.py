@@ -43,6 +43,8 @@ _SERVICE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bemail\s*server\b|\bmail\s*server\b"), "Email Server"),
     (re.compile(r"\bcolocation\b|\bcho\s+dat\s+may\s+chu\b|\b(?:lap\s+dat|dat)\s+(?:may\s+chu|server|sever)\b"), "Colocation"),
     (re.compile(r"\bdedicated\s*server\b|\bmay chu vat ly\b"), "Dedicated Server"),
+    (re.compile(r"\b(?:cloud\s*storage|luu\s*tru\s*dam\s*may|object\s*storage|s3\s*storage)\b"), "Cloud Storage"),
+    (re.compile(r"\b(?:cloud\s*backup|sao\s*luu\s*dam\s*may|goi\s*backup|dich\s*vu\s*backup)\b"), "Cloud Backup"),
     (re.compile(r"\b(?:dich\s+vu\s+cdn|cdn\s*&\s*streaming|thue\s+cdn|mua\s+cdn|goi\s+cdn|bao\s+gia\s+cdn|gia\s+cdn|co\s+cdn|cdn)\b"), "CDN"),
 ]
 
@@ -100,10 +102,18 @@ _CUSTOMER_BUDGET_CUE_RE = re.compile(
 )
 
 
+_NON_BUDGET_AMOUNT_CONTEXT_RE = re.compile(
+    r"\b(?:mat|thiet\s+hai|quang\s+cao|doanh\s+thu|loi\s+nhuan|phat|lo\s+mat|chi\s+phi\s+quang\s+cao)\b"
+)
+
+
 def _extract_budget(norm_text: str) -> str:
     if _COMPETITOR_PRICE_CUE_RE.search(norm_text) and not _CUSTOMER_BUDGET_CUE_RE.search(norm_text):
         return UNKNOWN_VALUE
+    if _NON_BUDGET_AMOUNT_CONTEXT_RE.search(norm_text) and not _CUSTOMER_BUDGET_CUE_RE.search(norm_text):
+        return UNKNOWN_VALUE
     patterns = (
+        re.compile(r"\b(\d+\s*(?:trieu|tr)\s*\d{1,3})\b"),
         re.compile(r"(?:ngan sach|tam|khoang|duoi|toi da|budget)?\s*(\d+(?:[.,]\d+)?\s*(?:trieu|tr|k|ngan|nghin|vnd|d)\b(?:\s*/\s*(?:thang|nam))?)"),
         re.compile(r"\b(duoi\s+\d+(?:[.,]\d+)?\s*(?:trieu|tr|k|vnd))\b"),
     )

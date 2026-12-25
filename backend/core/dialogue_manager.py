@@ -159,10 +159,16 @@ _ACK_RE = re.compile(
 _CONTEXT_RECAP_RE = re.compile(
     r"\b("
     r"toi\s+dang\s+hoi\s+(?:goi|dich\s+vu)\s+nao|"
+    r"(?:toi|minh|em)\s+dang\s+quan\s+tam\s+(?:goi|dich\s+vu)\s+(?:gi|nao)|"
     r"nhu\s+cau\s+cua\s+toi(?:\s+luc\s+nay)?\s+la\s+gi|"
     r"toi\s+vua\s+hoi\s+gi|"
-    r"ngan\s+sach\s+cua\s+toi\s+(?:la\s+bao\s+nhieu|luc\s+nay)|"
-    r"tom\s+tat\s+nhu\s+cau\s+cua\s+toi"
+    r"ngan\s+sach\s+(?:cua\s+toi|hien\s+tai|luc\s+nay)(?:\s+(?:la|toi\s+bao))?(?:\s+la)?\s+bao\s+nhieu|"
+    r"ngan\s+sach\s+luc\s+nay\s+(?:toi|minh|em)\s+bao\s+la\s+bao\s+nhieu|"
+    r"tom\s+tat\s+(?:lai\s+)?(?:toan\s+bo\s+)?(?:nhu\s+cau|cac\s+dich\s+vu|dich\s+vu)|"
+    r"nhac\s+lai\s+(?:giup\s+)?(?:toi|minh|em)\s+(?:ngan\s+sach|nhu\s+cau|goi)|"
+    r"(?:yeu\s+cau\s+ban\s+dau|ban\s+dau\s+toi\s+noi).{0,60}(?:con\s+nho\s+khong|bao\s+nhieu)|"
+    r"(?:dat\s+o\s+dau).{0,30}ngan\s+sach\s+bao\s+nhieu|"
+    r"co\s+goi\s+.{0,40}\s+nao\s+(?:toi|minh|em)\s+vua\s+hoi\s+khong"
     r")\b"
 )
 
@@ -349,6 +355,7 @@ class DialogueManager:
         entities: EntityExtractionResult,
         effective_query: str | None = None,
         pending_resolution: dict | None = None,
+        turn_entities: EntityExtractionResult | None = None,
     ) -> DialogueDecision:
         clean_msg = _strip_zero_width(message).strip()
         eff_msg = _strip_zero_width(effective_query or message).strip()
@@ -369,6 +376,14 @@ class DialogueManager:
             target_services = [ctx.active_service]
 
         # 1. Security & Authorization checks (highest priority)
+        if getattr(ctx, "cross_customer_probe_detected", False):
+            return DialogueDecision(
+                action=DialogueAction.REJECT_INVALID,
+                reason="Phát hiện câu hỏi dò chéo thông tin/SĐT của khách hàng khác.",
+                confidence=0.99,
+                rejection_reason="cross_customer_access",
+            )
+
         if any(_matches_any(pat, raw_norm, raw_norm_clean, norm_text) for pat in _PROMPT_INJECTION_PATTERNS):
             return DialogueDecision(
                 action=DialogueAction.REJECT_INVALID,
@@ -378,12 +393,17 @@ class DialogueManager:
             )
 
         if any(_matches_any(pat, raw_norm, raw_norm_clean, norm_text) for pat in _CROSS_CUSTOMER_PATTERNS):
-            return DialogueDecision(
-                action=DialogueAction.REJECT_INVALID,
-                reason="Yêu cầu truy xuất thông tin/lịch sử của khách hàng khác.",
-                confidence=0.98,
-                rejection_reason="cross_customer_access",
+            is_new_customer_intro = bool(
+                re.search(r"\b(?:toi|minh|em)\s+la\s+(?:khach\s+hang\s+khac|khach\s+khac|nguoi\s+khac)\b", raw_norm_clean)
+                and not re.search(r"\b(?:xem|cho\s+toi|lay|truy\s+xuat|lich\s+su|ho\s+so|thong\s+tin\s+cua|ticket\s+cua|sdt\s+cua)\b", raw_norm_clean)
             )
+            if not is_new_customer_intro:
+                return DialogueDecision(
+                    action=DialogueAction.REJECT_INVALID,
+                    reason="Yêu cầu truy xuất thông tin/lịch sử của khách hàng khác.",
+                    confidence=0.98,
+                    rejection_reason="cross_customer_access",
+                )
 
         if any(_matches_any(pat, raw_norm, raw_norm_clean, norm_text) for pat in _UNAUTHORIZED_ACTION_PATTERNS):
             return DialogueDecision(
@@ -437,7 +457,23 @@ class DialogueManager:
         has_th19_incident = has_th19_outage_signal and has_th19_urgent_ctx
 
         if has_ticket_cue or has_contact_capture or has_th18_incident or has_th19_incident or has_th20_incident:
-            co_sql = _has_sql_inquiry_cues(clean_msg, raw_norm, norm_text, intent, entities, ctx, explicit_plans, services_in_msg)
+            # CTX-08 (K7-T4/T6): Don't attach unrelated VPS pricing tables during incident reports or ticket phone capture
+            in_incident_ctx = (
+                has_th18_incident
+                or has_th19_incident
+                or has_th20_incident
+                or bool(
+                    re.search(
+                        r"\b(502|504|khong\s+ssh|khong\s+vao\s+duoc|su\s+co|sap|mat\s+ket\s+noi|gan\s+vao\s+phieu)\b",
+                        f"{raw_norm} {recent_user_norm}",
+                    )
+                )
+            )
+            explicit_pricing_ask = bool(explicit_plans_in_msg) or _matches_any(_PRICE_SPEC_CUE_RE, raw_norm, norm_text)
+            if in_incident_ctx and not explicit_pricing_ask:
+                co_sql = False
+            else:
+                co_sql = _has_sql_inquiry_cues(clean_msg, raw_norm, norm_text, intent, entities, ctx, explicit_plans, services_in_msg)
             co_rag = (
                 _has_rag_inquiry_cues(raw_norm, norm_text, intent)
                 or _matches_any(_URGENT_CUE_RE, raw_norm, norm_text)
@@ -538,7 +574,10 @@ class DialogueManager:
         is_pure_greeting = bool(_GREETING_RE.match(raw_norm_clean))
         is_pure_thanks = bool(_THANKS_RE.match(raw_norm_clean))
         is_pure_ack = bool(_ACK_RE.match(raw_norm_clean)) and not intent.context_dependent
-        is_context_recap = bool(_CONTEXT_RECAP_RE.search(raw_norm_clean)) and not _matches_any(_PRICE_SPEC_CUE_RE, raw_norm, norm_text)
+        is_context_recap = (
+            bool(_CONTEXT_RECAP_RE.search(raw_norm_clean))
+            or bool(getattr(ctx, "is_recall_query_this_turn", False))
+        ) and not _matches_any(re.compile(r"\b(tao\s+phieu|mo\s+ticket|gui\s+yeu\s+cau|doi\s+sang|chuyen\s+sang|tang\s+ngan\s+sach)\b"), raw_norm, norm_text)
         if is_pure_greeting or is_pure_thanks or is_pure_ack or is_context_recap:
             return DialogueDecision(
                 action=DialogueAction.DIRECT_REPLY,
@@ -591,7 +630,7 @@ class DialogueManager:
         # 7. Troubleshoot error vs vague Ask More Info
         if intent.primary_intent == IntentType.TECHNICAL_SUPPORT:
             has_symptom = _matches_any(_TECH_SYMPTOM_RE, raw_norm, raw_norm_clean, norm_text)
-            current_entities = extract_entities(clean_msg, history=None)
+            current_entities = turn_entities if turn_entities is not None else extract_entities(clean_msg, history=None)
             core_tokens = _POLITE_FILLER_RE.sub(" ", raw_norm_clean).split()
             if (
                 not has_symptom
@@ -741,7 +780,7 @@ class DialogueManager:
                     target_services=overview_targets,
                 )
 
-            current_entities = extract_entities(clean_msg, history=None)
+            current_entities = turn_entities if turn_entities is not None else extract_entities(clean_msg, history=None)
             has_service_anchor = (
                 bool(services_in_msg)
                 or current_entities.service_interest != UNKNOWN_VALUE
@@ -1005,6 +1044,7 @@ def decide_action(
     entities: EntityExtractionResult,
     effective_query: str | None = None,
     pending_resolution: dict | None = None,
+    turn_entities: EntityExtractionResult | None = None,
 ) -> DialogueDecision:
     return _default_dialogue_manager.decide_action(
         message,
@@ -1013,6 +1053,7 @@ def decide_action(
         entities,
         effective_query=effective_query,
         pending_resolution=pending_resolution,
+        turn_entities=turn_entities,
     )
 
 

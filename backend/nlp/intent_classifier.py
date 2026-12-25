@@ -224,7 +224,12 @@ def _llm_classify_intent(message: str, context_hint: str = "") -> IntentType | N
         f"Câu hỏi: {message}"
     )
     ollama_url = (os.getenv("OLLAMA_URL") or OLLAMA_BASE_URL).rstrip("/")
-    gen_model = (os.getenv("GENERATION_MODEL") or GENERATION_MODEL).strip() or GENERATION_MODEL
+    try:
+        from backend.core.response_generator import get_effective_generation_model
+
+        gen_model = get_effective_generation_model()
+    except Exception:
+        gen_model = (os.getenv("GENERATION_MODEL") or GENERATION_MODEL).strip() or GENERATION_MODEL
     try:
         from backend.core.fast_cache import acquire_ollama_slot
 

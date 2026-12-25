@@ -117,6 +117,17 @@ def _consume_expr_value(expr: str, params_iter, row: dict[str, Any] | None = Non
             if v is not None:
                 return v
         return None
+    if upper.startswith("GREATEST(") and raw.endswith(")"):
+        inner = raw[len("GREATEST("):-1]
+        args = _split_top_level(inner)
+        vals = [_consume_expr_value(a, params_iter, row=row, excluded=excluded) for a in args]
+        non_null = [v for v in vals if v is not None]
+        if not non_null:
+            return None
+        try:
+            return max(int(v) if isinstance(v, (int, float, str)) and str(v).lstrip("-").isdigit() else v for v in non_null)
+        except Exception:
+            return max(non_null, key=lambda x: str(x))
     if upper.startswith("NULLIF(") and raw.endswith(")"):
         inner = raw[len("NULLIF("):-1]
         args = _split_top_level(inner)
@@ -537,11 +548,18 @@ class InMemoryPostgres:
             lhs, rhs = assign.split("=", 1)
             lcol = lhs.strip().split(".")[-1]
             rhs_clean = rhs.strip()
-            # Pre-consume params for SET in order
+            # Pre-consume params for SET in order (preserve raw expr for GREATEST so row column is evaluated per-row)
             if "%s" in rhs_clean:
-                # Special handling for COALESCE(%s, col) vs direct %s
                 upper = _strip_cast(rhs_clean).upper()
-                if upper.startswith("COALESCE("):
+                if upper.startswith("GREATEST(") and rhs_clean.rstrip().endswith(")"):
+                    inner = _strip_cast(rhs_clean)[len("GREATEST("):-1]
+                    args = _split_top_level(inner)
+                    resolved_args = [
+                        _consume_expr_value(a, params_iter, row={}) if "%s" in a else a
+                        for a in args
+                    ]
+                    parsed_assigns.append((lcol, resolved_args, "greatest"))
+                elif upper.startswith("COALESCE("):
                     val = _consume_expr_value(rhs_clean, params_iter, row={})
                     parsed_assigns.append((lcol, val, "coalesce"))
                 else:
@@ -555,7 +573,16 @@ class InMemoryPostgres:
         for row in self.tables[table]:
             if pred(row):
                 for lcol, val, mode in parsed_assigns:
-                    if mode == "coalesce":
+                    if mode == "greatest":
+                        ev_vals = []
+                        for a in val:
+                            if isinstance(a, str) and (a.upper().startswith("COALESCE(") or re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_.]*", a)):
+                                ev_vals.append(_consume_expr_value(a, iter([]), row=row))
+                            else:
+                                ev_vals.append(a)
+                        non_null = [v for v in ev_vals if v is not None]
+                        final_val = max(non_null) if non_null else None
+                    elif mode == "coalesce":
                         final_val = val if val is not None else row.get(lcol)
                     elif mode == "direct":
                         final_val = val
@@ -854,6 +881,8 @@ def patched_postgres(db: InMemoryPostgres | None = None):
         "backend.services.rag_admin_service.get_connection",
         "backend.services.ai_observability_service.get_connection",
         "backend.core.context_manager.get_connection",
+        "backend.core.memory_facts.get_connection",
+        "backend.core.summary_queue.get_connection",
         "backend.core.dialogue_manager.get_connection",
         "backend.core.datacenter_info.get_connection",
         "backend.rag.retriever.get_connection",

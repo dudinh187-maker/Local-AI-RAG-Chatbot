@@ -93,7 +93,12 @@ Hãy trả lời câu hỏi theo đúng các quy tắc đã đưa ra.
     messages.append({"role": "user", "content": user_prompt})
 
     # 5. Gọi Ollama API với temperature = 0 như generator.py
-    gen_model = (os.getenv("GENERATION_MODEL") or GENERATION_MODEL).strip() or GENERATION_MODEL
+    try:
+        from backend.core.response_generator import get_effective_generation_model
+
+        gen_model = get_effective_generation_model()
+    except Exception:
+        gen_model = (os.getenv("GENERATION_MODEL") or GENERATION_MODEL).strip() or GENERATION_MODEL
     ollama_url = (os.getenv("OLLAMA_URL") or OLLAMA_BASE_URL).rstrip("/")
     response = requests.post(
         f"{ollama_url}/api/chat",

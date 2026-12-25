@@ -798,10 +798,13 @@
       session.lastActivity || session.createdAt
     )}`;
 
-    // Restore cached AI summary if generated earlier in this session
+    // Restore cached AI summary ONLY if it matches the latest message_id in this session (fix stale cachedSummaries)
+    const lastMsgObj = session.messages[session.messages.length - 1];
+    const currentLastMsgId = lastMsgObj ? lastMsgObj.id : 0;
     const cached = cachedSummaries.get(session.sessionId);
-    if (cached && chatSummaryBox) {
-      chatSummaryModel.textContent = `Tóm tắt hội thoại (${cached.model})`;
+    const cacheIsFresh = cached && (!currentLastMsgId || !cached.lastMessageId || cached.lastMessageId === currentLastMsgId);
+    if (cacheIsFresh && chatSummaryBox) {
+      chatSummaryModel.textContent = `Tóm tắt hội thoại (${cached.model}${cached.cached ? ' · cache' : ''})`;
       chatSummaryText.textContent = cached.summary;
       chatSummaryExtracted.textContent = cached.extractedInfo;
       chatSummaryActions.textContent = cached.nextActions;
@@ -939,23 +942,27 @@
 
   summarizeChatBtn?.addEventListener('click', async () => {
     if (!selectedChatSessionId || summarizeChatBtn.disabled) return;
+    const forceRefresh = Boolean(chatSummaryBox && !chatSummaryBox.hidden);
     summarizeChatBtn.disabled = true;
     const origLabel = summarizeChatBtn.querySelector('span');
-    if (origLabel) origLabel.textContent = 'Ollama đang tóm tắt…';
+    if (origLabel) origLabel.textContent = forceRefresh ? 'Đang tóm tắt lại…' : 'Ollama đang tóm tắt…';
 
     try {
-      const res = await fetch(`/api/admin/chats/${encodeURIComponent(selectedChatSessionId)}/summarize`, {
+      const qs = forceRefresh ? '?force=true' : '';
+      const res = await fetch(`/api/admin/chats/${encodeURIComponent(selectedChatSessionId)}/summarize${qs}`, {
         method: 'POST'
       });
       const data = await res.json();
       if (res.ok && data.ok) {
         cachedSummaries.set(selectedChatSessionId, data);
-        if (chatSummaryModel) chatSummaryModel.textContent = `Tóm tắt hội thoại (${data.model})`;
+        if (chatSummaryModel) {
+          chatSummaryModel.textContent = `Tóm tắt hội thoại (${data.model}${data.cached ? ' · cache' : ''})`;
+        }
         if (chatSummaryText) chatSummaryText.textContent = data.summary;
         if (chatSummaryExtracted) chatSummaryExtracted.textContent = data.extractedInfo;
         if (chatSummaryActions) chatSummaryActions.textContent = data.nextActions;
         if (chatSummaryBox) chatSummaryBox.hidden = false;
-        showToast('Đã tạo tóm tắt hội thoại bằng Ollama thành công.');
+        showToast(data.cached ? 'Đã tải tóm tắt từ bộ nhớ đệm DB.' : 'Đã tạo tóm tắt hội thoại bằng Ollama thành công.');
       } else {
         showToast(data.message || 'Không thể tóm tắt hội thoại lúc này.');
       }
@@ -963,7 +970,7 @@
       showToast('Lỗi kết nối khi gọi dịch vụ tóm tắt Ollama.');
     } finally {
       summarizeChatBtn.disabled = false;
-      if (origLabel) origLabel.textContent = 'Tóm tắt bằng Ollama AI';
+      if (origLabel) origLabel.textContent = forceRefresh ? 'Tóm tắt lại' : 'Tóm tắt bằng Ollama AI';
     }
   });
 

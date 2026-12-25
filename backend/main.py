@@ -25,7 +25,12 @@ from starlette.concurrency import run_in_threadpool
 
 from backend.core.datacenter_info import DATACENTER_NODES, sync_datacenter_rag_document
 from backend.core.fast_cache import CHAT_RESPONSE_CACHE, invalidate_knowledge_caches
-from backend.core.response_generator import ModelUnavailableError, _get_env_model_config, _model_in_tags
+from backend.core.response_generator import (
+    ModelUnavailableError,
+    _get_env_model_config,
+    _model_in_tags,
+    get_effective_generation_model,
+)
 from backend.database.connection import (
     ensure_local_postgresql_started,
     get_connection,
@@ -252,7 +257,7 @@ def api_health():
         "ragConnected": diagnostics.get("tableCounts", {}).get("approved_chunks", 0) > 0,
         "ragEngine": get_rag_engine_status(),
         "modelConfig": {
-            "baseModel": (os.getenv("GENERATION_MODEL") or "qwen2.5:7b").strip() or "qwen2.5:7b",
+            "baseModel": get_effective_generation_model(),
             "finetunedModel": (os.getenv("FINETUNED_GENERATION_MODEL") or "").strip(),
             "activeMode": (os.getenv("ACTIVE_MODEL_MODE") or "base").strip().lower() or "base",
         },
@@ -671,7 +676,8 @@ def api_admin_overview(_admin: str = Depends(require_admin)):
                     cm.created_at
                 FROM conversation_sessions cs
                 JOIN chat_messages cm ON cm.session_id = cs.session_id
-                ORDER BY cs.last_activity DESC, cm.message_id ASC;
+                ORDER BY cs.last_activity DESC, cm.message_id ASC
+                LIMIT 2000;
                 """
             )
             raw_session_msgs = cur.fetchall()
@@ -714,7 +720,10 @@ def api_admin_overview(_admin: str = Depends(require_admin)):
                     }
                 )
 
-            chat_sessions = list(sessions_map.values())
+            chat_sessions = list(sessions_map.values())[:50]
+            for cs_item in chat_sessions:
+                if len(cs_item["messages"]) > 40:
+                    cs_item["messages"] = cs_item["messages"][-40:]
 
             cur.execute("SELECT email, subscribed_at FROM newsletter_subscribers ORDER BY subscriber_id DESC;")
             subscribers = [
@@ -809,8 +818,8 @@ def api_admin_unmet_notes(limit: int = 100, _admin: str = Depends(require_admin)
 
 
 @app.post("/api/admin/chats/{session_token}/summarize")
-def api_summarize_chat(session_token: str, _admin: str = Depends(require_admin)):
-    summary = summarize_chat_session(session_token)
+def api_summarize_chat(session_token: str, force: bool = False, _admin: str = Depends(require_admin)):
+    summary = summarize_chat_session(session_token, force=force)
     if not summary:
         raise HTTPException(status_code=404, detail="Không tìm thấy dữ liệu tin nhắn của phiên này.")
     return {"ok": True, **summary}

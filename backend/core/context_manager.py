@@ -39,6 +39,35 @@ _MEM_SESSIONS_LOCK = threading.Lock()
 _MEM_SESSIONS: OrderedDict[str, CustomerContext] = OrderedDict()
 _MEM_SESSIONS_MAX = 4096
 
+# Per-session RLock registry to prevent concurrent turns on the same session from clobbering state
+_SESSION_LOCKS_GUARD = threading.Lock()
+_SESSION_LOCKS: OrderedDict[str, threading.RLock] = OrderedDict()
+_SESSION_LOCKS_MAX = 4096
+
+
+def get_session_lock(session_key: str) -> threading.RLock:
+    key = (session_key or "__default__").strip() or "__default__"
+    with _SESSION_LOCKS_GUARD:
+        lock = _SESSION_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _SESSION_LOCKS[key] = lock
+            while len(_SESSION_LOCKS) > _SESSION_LOCKS_MAX:
+                _SESSION_LOCKS.popitem(last=False)
+        else:
+            _SESSION_LOCKS.move_to_end(key)
+        return lock
+
+
+from contextlib import contextmanager
+
+
+@contextmanager
+def session_lock(session_key: str):
+    lock = get_session_lock(session_key)
+    with lock:
+        yield
+
 
 def _get_mem_context(token: str) -> CustomerContext:
     with _MEM_SESSIONS_LOCK:
@@ -61,10 +90,27 @@ def _save_mem_context(ctx: CustomerContext) -> None:
             _MEM_SESSIONS.popitem(last=False)
 
 # Env-overridable configuration constants
-CONTEXT_RECENT_WINDOW = int(os.getenv("CONTEXT_RECENT_WINDOW", "6"))
+CONTEXT_RECENT_WINDOW = int(os.getenv("CONTEXT_RECENT_WINDOW", "16"))
 CONTEXT_SUMMARY_TRIGGER_MESSAGES = int(os.getenv("CONTEXT_SUMMARY_TRIGGER_MESSAGES", "8"))
-CONTEXT_SUMMARY_BATCH_MESSAGES = int(os.getenv("CONTEXT_SUMMARY_BATCH_MESSAGES", "8"))
+CONTEXT_SUMMARY_BATCH_MESSAGES = int(os.getenv("CONTEXT_SUMMARY_BATCH_MESSAGES", "6"))
 CONTEXT_MAX_HISTORY_TOKENS = int(os.getenv("CONTEXT_MAX_HISTORY_TOKENS", "1400"))
+MIN_RECENT_MESSAGES = 4
+
+
+def get_max_history_tokens() -> int:
+    """Compute history token budget dynamically at runtime from OLLAMA_NUM_CTX / hardware profile."""
+    explicit = os.getenv("CONTEXT_MAX_HISTORY_TOKENS")
+    if explicit and explicit.strip().isdigit():
+        return max(300, int(explicit.strip()))
+    try:
+        from backend.core.response_generator import get_hardware_profile_config
+
+        hw = get_hardware_profile_config()
+        num_ctx = int(os.getenv("OLLAMA_NUM_CTX") or hw.get("num_ctx") or 2560)
+    except Exception:
+        num_ctx = int(os.getenv("OLLAMA_NUM_CTX") or 2560)
+    # Reserve ~55% of num_ctx for system prompt + RAG/SQL context + completion headroom
+    return max(400, min(1800, int(num_ctx * 0.45)))
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 GENERATION_MODEL = os.getenv("GENERATION_MODEL", "qwen2.5:7b")
@@ -108,6 +154,8 @@ _ALL_SERVICE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bemail\s*server\b|\bmail\s*server\b|\bemail\s+doanh\s+nghiep\b"), "Email Server"),
     (re.compile(r"\bcolocation\b|\bcho\s+dat\s+may\s+chu\b|\b(?:lap\s+dat|dat)\s+(?:may\s+chu|server|sever)\b|\bcho\s+dat\b|\bcolo\b"), "Colocation"),
     (re.compile(r"\bdedicated\s*server\b|\bmay\s+chu\s+vat\s+ly\b"), "Dedicated Server"),
+    (re.compile(r"\b(?:cloud\s*storage|luu\s*tru\s*dam\s*may|object\s*storage|s3\s*storage)\b"), "Cloud Storage"),
+    (re.compile(r"\b(?:cloud\s*backup|sao\s*luu\s*dam\s*may|goi\s*backup|dich\s*vu\s*backup)\b"), "Cloud Backup"),
     (re.compile(r"\b(?:dich\s+vu\s+cdn|cdn\s*&\s*streaming|thue\s+cdn|mua\s+cdn|goi\s+cdn|bao\s+gia\s+cdn|gia\s+(?:dich\s+vu\s+)?cdn|co\s+(?:dich\s+vu\s+)?cdn)\b"), "CDN"),
 )
 
@@ -118,8 +166,81 @@ _REVISION_CUE_RE = re.compile(
     r"\b(doi\s+sang|chuyen\s+sang|tang\s+len|giam\s+xuong|nang\s+len|ha\s+xuong|thay\s+vi|ngan\s+sach\s+moi|thuc\s+ra|sua\s+lai)\b"
 )
 _CONTACT_CHANGE_CUE_RE = re.compile(
-    r"\b(doi\s+(?:sdt|so\s+dien\s+thoai|email|mail)|(?:sdt|so\s+dien\s+thoai|email|mail)\s+moi|cap\s+nhat\s+(?:sdt|so\s+dien\s+thoai|email|lien\s+he))\b"
+    r"\b(doi\s+(?:so\s*dien\s*thoai|sdt|email)|sua\s+(?:so\s*dien\s*thoai|sdt|email)|nhap\s+nham\s+(?:so|sdt|email)|cap\s+nhat\s+(?:sdt|so\s*dien\s*thoai|email))\b"
 )
+_NEW_CUSTOMER_SWITCH_CUE_RE = re.compile(
+    r"\b(?:toi|minh|em)\s+la\s+(?:khach\s+hang\s+khac|khach\s+khac|nguoi\s+khac|(?:anh|chi|ong|ba)\s+[a-z]{2,})\b"
+)
+_RECALL_OR_VERIFICATION_PROBE_RE = re.compile(
+    r"\b("
+    r"co\s+goi\s+.{0,40}\s+nao\s+(?:toi|minh|em)\s+vua\s+hoi|"
+    r"(?:toi|minh|em)\s+(?:vua|da|luc\s+nay)\s+(?:hoi|bao|nhac|noi)\b|"
+    r"luc\s+nay\s+(?:toi|minh|em)\s+bao\b|"
+    r"nhac\s+lai\s+(?:giup\s+)?(?:toi|minh|em)|"
+    r"tom\s+tat\s+(?:lai\s+)?(?:toan\s+bo\s+)?(?:nhu\s+cau|cac\s+dich\s+vu|dich\s+vu|nhung\s+gi)|"
+    r"ban\s+(?:con\s+)?nho\s+khong|"
+    r"(?:toi|minh|em)\s+dang\s+quan\s+tam\s+dich\s+vu\s+gi|"
+    r"(?:toi|minh|em)\s+muon\s+dat\s+o\s+dau\s+va\s+ngan\s+sach|"
+    r"ngan\s+sach\s+(?:hien\s+tai|cua\s+(?:toi|minh|em)|luc\s+nay)\s+(?:la\s+)?bao\s+nhieu"
+    r")\b"
+)
+_EXPLICIT_STATE_UPDATE_RE = re.compile(
+    r"\b(doi\s+sang|chuyen\s+sang|chuyen\s+qua|tang\s+ngan\s+sach|nang\s+ngan\s+sach|giam\s+ngan\s+sach|muon\s+thue\s+moi|tao\s+phieu|mo\s+ticket|gui\s+yeu\s+cau)\b"
+)
+_CROSS_PROBE_CUE_RE = re.compile(
+    r"\b(the\s+nao\s+roi|cua\s+(?:nguoi|khach)(?:\s+dung)?\s+truoc|lich\s+su\s+cua|ho\s+so\s+cua|ticket\s+cua|phieu\s+cua|cua\s+khach)\b"
+)
+
+
+_NATURAL_RESET_RE = re.compile(
+    r"^(?:(?:hay|cho\s+(?:toi|minh)|toi\s+muon|minh\s+muon)\s+)?"
+    r"(?:bat\s+dau\s+lai|lam\s+moi\s+(?:cuoc\s+tro\s+chuyen|hoi\s+thoai|ngu\s+canh)|"
+    r"chu\s+de\s+moi|hoi\s+chuyen\s+khac|xoa\s+ngu\s+canh\s+cu|reset\s+(?:hoi\s+thoai|chat|ngu\s+canh)|tu\s+dau\s+nhe)"
+    r"(?:\s+(?:nhe|nha|di|tu\s+dau|a|giup\s+(?:toi|minh)))?$"
+)
+_NON_BUDGET_MONEY_RE = re.compile(
+    r"\b(?:mat|thiet\s+hai|quang\s+cao|doanh\s+thu|loi\s+nhuan|phat|lo\s+mat)\b"
+)
+_BUDGET_EXPLICIT_CUE_RE = re.compile(
+    r"\b(?:ngan\s+sach|chi\s+co|toi\s+da|chi\s+tra|nang\s+ngan\s+sach|tam\s+gia|budget|duoi)\b"
+)
+_UNREJECT_CUE_RE = re.compile(r"\b(?:chon\s+lai|lay\s+lai|xem\s+lai|doi\s+y\s+chon|thu\s+lai)\b")
+
+
+def clear_slot(ctx: CustomerContext, slot_name: str) -> None:
+    """Clear a single structured slot on CustomerContext cleanly."""
+    name = (slot_name or "").strip().lower()
+    if name in ("budget", "budget_vnd", "budget_text"):
+        ctx.budget_text = UNKNOWN_VALUE
+        ctx.budget_vnd = None
+    elif name == "location":
+        ctx.preferred_location = UNKNOWN_VALUE
+    elif name in CANONICAL_TECH_KEYS:
+        ctx.technical_requirements[name] = UNKNOWN_VALUE
+    elif name == "pending":
+        ctx.pending_options = []
+        ctx.pending_question_type = ""
+        ctx.pending_prompt_excerpt = ""
+    elif name == "rejected_plans":
+        ctx.rejected_plans = []
+
+
+def is_natural_reset_request(message: str) -> bool:
+    norm = strip_vietnamese_tones(_strip_zero_width(message)).lower()
+    norm = re.sub(r"[^\w\s]", " ", norm)
+    norm = re.sub(r"\s+", " ", norm).strip()
+    return bool(_NATURAL_RESET_RE.match(norm))
+
+
+def is_recall_or_verification_query(message: str) -> bool:
+    norm = strip_vietnamese_tones(_strip_zero_width(message)).lower()
+    norm = re.sub(r"[^\w\s]", " ", norm)
+    norm = re.sub(r"\s+", " ", norm).strip()
+    if not norm:
+        return False
+    if _EXPLICIT_STATE_UPDATE_RE.search(norm):
+        return False
+    return bool(_RECALL_OR_VERIFICATION_PROBE_RE.search(norm))
 _BANDWIDTH_RE = re.compile(
     r"\b(\d+\s*(?:mbps|gbps)|bang\s*thong\s*(?:khong\s*gioi\s*han|unlimited|\d+\s*(?:mbps|gbps|tb|gb)))\b"
 )
@@ -139,7 +260,7 @@ _FALLBACK_PLAN_RE = re.compile(
 
 _REFERENTIAL_CUE_RE = re.compile(
     r"\b("
-    r"goi\s+do|goi\s+nay|goi\s+tren|goi\s+kia|goi\s+vua\s+roi|"
+    r"goi\s+do|goi\s+nay|goi\s+tren|goi\s+kia|goi\s+vua\s+roi|cua\s+no|no|"
     r"cai\s+do|cai\s+nay|cai\s+kia|dich\s+vu\s+do|dich\s+vu\s+nay|ben\s+do|"
     r"2\s+goi\s+do|hai\s+goi|2\s+goi\s+tren|ca\s+2\s+goi|ca\s+hai\s+goi|cac\s+goi\s+do|cac\s+goi\s+tren|"
     r"goi\s+dau\s+tien|goi\s+thu\s+nhat|goi\s+thu\s+1|goi\s+thu\s+hai|goi\s+thu\s+2|"
@@ -165,7 +286,8 @@ _AFFIRMATIVE_REPLY_RE = re.compile(
     r"^(?:da\s+)?(?:co|vang|ok|oke|okay|duoc|dong\s+y|tu\s+van\s+di|co\s+nhe|co\s+a|cho\s+xem|xem\s+di|yes|uh|dung\s+roi|chuan\s+roi)(?:\s+(?:a|nhe|ban|shop|ad|di))?$"
 )
 _NEGATIVE_REPLY_RE = re.compile(
-    r"^(?:da\s+)?(?:khong|khong\s+can|khong\s+muon|khong\s+a|khong\s+dau|thoi|thoi\s+a|thoi\s+khong|chua\s+can|chua\s+muon|bo\s+qua|no)(?:\s+(?:a|nhe|dau|ban|shop|ad|cam\s+on))?$"
+    r"^(?:da\s+)?(?:khong|khong\s+can(?:\s+nua)?|khong\s+muon|khong\s+a|khong\s+dau|thoi|thoi\s+a|thoi\s+khong|chua\s+can|chua\s+muon|bo\s+qua|no)"
+    r"(?:\s+(?:dau|nua|a|nhe|ban|shop|ad|cam\s+on(?:\s+(?:ban|shop|ad|nhieu))?))*$"
 )
 _OPTION_NUM_RE = re.compile(
     r"^(?:(?:toi|minh|em|cho\s+(?:toi|minh|em))\s+)?(?:(?:chon|lay|xem|chi\s+tiet|tu\s+van|mua|hoi(?:\s+ve)?)\s+)?"
@@ -228,12 +350,18 @@ class CustomerContext(BaseModel):
     unmet_notes: list[dict[str, Any]] = Field(default_factory=list)
     history_summary: str = ""
     summary_through_message_id: int = 0
+    summary_version: int = 0
     context_fence_message_id: int = 0
     recent_messages: list[dict] = Field(default_factory=list)
     total_message_count: int = 0
     estimated_history_tokens: int = 0
     summary_applied: bool = False
     episodic_memories: list[dict[str, Any]] = Field(default_factory=list)
+    memory_facts: list[dict[str, Any]] = Field(default_factory=list, exclude=True)
+    fence_triggered_this_turn: bool = Field(default=False, exclude=True)
+    cross_customer_probe_detected: bool = Field(default=False, exclude=True)
+    is_recall_query_this_turn: bool = Field(default=False, exclude=True)
+    pending_summary_job: Any = Field(default=None, exclude=True)
 
 
 def _strip_zero_width(text: str | None) -> str:
@@ -387,6 +515,7 @@ def _serialize_context_state(ctx: CustomerContext) -> dict[str, Any]:
         "topics": {k: v.model_dump() for k, v in ctx.topics.items()},
         "unmet_notes": list(ctx.unmet_notes[-20:]),
         "context_fence_message_id": int(ctx.context_fence_message_id or 0),
+        "summary_version": int(getattr(ctx, "summary_version", 0) or 0),
         "phone": ctx.phone,
         "email": ctx.email,
         "full_name": ctx.full_name,
@@ -525,9 +654,10 @@ def resolve_pending_option_reply(message: str, ctx: CustomerContext) -> dict[str
     if not norm_clean:
         return None
 
-    # Build available option list from pending_options or fallback last_mentioned_plans
+    # Build available option list: P1-3 do NOT hijack bare numbers ("3", "12") when pending_options is empty
+    has_explicit_option_word = bool(re.match(r"^(?:(?:toi|minh|em|cho\s+(?:toi|minh|em))\s+)?(?:chon|lay|xem|chi\s+tiet|goi|so|muc|phuong\s+an|dich\s+vu)\b", norm_clean))
     options: list[dict[str, Any]] = list(ctx.pending_options or [])
-    if not options and ctx.last_mentioned_plans:
+    if not options and has_explicit_option_word and ctx.last_mentioned_plans:
         options = [
             {"index": idx, "kind": "plan", "value": name, "label": name}
             for idx, name in enumerate(ctx.last_mentioned_plans, start=1)
@@ -706,7 +836,12 @@ def _extractive_narrative_merge(prior_narrative: str, newly_aged: list[dict]) ->
     return _sanitize_summary_delimiters("\n".join(bullets))
 
 
-def _llm_summarize_narrative(core_header: str, prior_narrative: str, newly_aged: list[dict]) -> str | None:
+def _llm_summarize_narrative(
+    core_header: str,
+    prior_narrative: str,
+    newly_aged: list[dict],
+    slot_already_held: bool = False,
+) -> str | None:
     if not newly_aged and not prior_narrative:
         return ""
     lines = []
@@ -724,47 +859,58 @@ def _llm_summarize_narrative(core_header: str, prior_narrative: str, newly_aged:
         f"{core_header}\n\nCác lượt hội thoại mới:\n{transcript}"
     )
     ollama_url = (os.getenv("OLLAMA_URL") or OLLAMA_BASE_URL).rstrip("/")
-    gen_model = (os.getenv("GENERATION_MODEL") or GENERATION_MODEL).strip() or GENERATION_MODEL
     try:
-        with acquire_ollama_slot(timeout=0.4) as acquired:
+        from backend.core.response_generator import get_effective_generation_model
+
+        gen_model = get_effective_generation_model()
+    except Exception:
+        gen_model = (os.getenv("GENERATION_MODEL") or GENERATION_MODEL).strip() or GENERATION_MODEL
+
+    def _call_ollama() -> str | None:
+        resp = requests.post(
+            f"{ollama_url}/api/chat",
+            json={
+                "model": gen_model,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": "Bạn là bộ tóm tắt ngữ cảnh hội thoại IT tiếng Việt cực kỳ súc tích, trung thực.",
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                "stream": False,
+                "keep_alive": "60m",
+                "options": {
+                    "temperature": 0,
+                    "num_ctx": int(os.getenv("OLLAMA_SUMMARY_NUM_CTX", "1024")),
+                    "num_predict": 180,
+                },
+            },
+            timeout=25,
+        )
+        resp.raise_for_status()
+        new_bullets = _sanitize_summary_delimiters((resp.json().get("message", {}).get("content") or "").strip())
+        if not new_bullets:
+            return None
+        merged: list[str] = []
+        for block in (prior_narrative, new_bullets):
+            if not block:
+                continue
+            for ln in _sanitize_summary_delimiters(block).splitlines():
+                c = ln.strip()
+                if c and c not in merged:
+                    merged.append(c)
+        if len(merged) > 6:
+            merged = merged[:2] + merged[-4:]
+        return "\n".join(merged) if merged else new_bullets
+
+    try:
+        if slot_already_held:
+            return _call_ollama()
+        with acquire_ollama_slot(timeout=0.0) as acquired:
             if not acquired:
                 return None
-            resp = requests.post(
-                f"{ollama_url}/api/chat",
-                json={
-                    "model": gen_model,
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": "Bạn là bộ tóm tắt ngữ cảnh hội thoại IT tiếng Việt cực kỳ súc tích, trung thực.",
-                        },
-                        {"role": "user", "content": prompt},
-                    ],
-                    "stream": False,
-                    "keep_alive": "60m",
-                    "options": {
-                        "temperature": 0,
-                        "num_ctx": int(os.getenv("OLLAMA_SUMMARY_NUM_CTX", "1024")),
-                        "num_predict": 180,
-                    },
-                },
-                timeout=25,
-            )
-            resp.raise_for_status()
-            new_bullets = _sanitize_summary_delimiters((resp.json().get("message", {}).get("content") or "").strip())
-            if not new_bullets:
-                return None
-            merged: list[str] = []
-            for block in (prior_narrative, new_bullets):
-                if not block:
-                    continue
-                for ln in _sanitize_summary_delimiters(block).splitlines():
-                    c = ln.strip()
-                    if c and c not in merged:
-                        merged.append(c)
-            if len(merged) > 6:
-                merged = merged[:2] + merged[-4:]
-            return "\n".join(merged) if merged else new_bullets
+            return _call_ollama()
     except Exception:
         return None
 
@@ -803,6 +949,7 @@ class ContextManager:
                         raw_state = {}
 
                     fence_id = int(raw_state.get("context_fence_message_id") or 0)
+                    summary_version = int(raw_state.get("summary_version") or 0)
                     summary_text = str(sess.get("summary_text") or "")
                     summary_through_id = int(sess.get("summary_through_message_id") or 0)
 
@@ -891,12 +1038,19 @@ class ContextManager:
             unmet_notes=list(raw_state.get("unmet_notes") or []),
             history_summary=summary_text,
             summary_through_message_id=summary_through_id,
+            summary_version=summary_version,
             context_fence_message_id=fence_id,
             recent_messages=recent_messages,
             total_message_count=total_count,
             estimated_history_tokens=0,
             summary_applied=bool(summary_text.strip()),
         )
+        try:
+            from backend.core.memory_facts import load_active_memory_facts
+
+            ctx.memory_facts = load_active_memory_facts(ctx.session_id, fence_id)
+        except Exception:
+            ctx.memory_facts = []
         ctx.estimated_history_tokens = self.estimate_prompt_history_tokens(ctx)
         return ctx
 
@@ -918,7 +1072,10 @@ class ContextManager:
         ctx.technical_requirements = _default_tech_requirements()
         ctx.last_mentioned_plans = []
         ctx.topics = {}
+        ctx.unmet_notes = []
         ctx.episodic_memories = []
+        ctx.memory_facts = []
+        ctx.pending_summary_job = None
 
     def _apply_turn_entities(
         self,
@@ -929,6 +1086,10 @@ class ContextManager:
         allow_fallback_entities: bool,
     ) -> None:
         norm_msg = normalize_vietnamese_text(user_message)
+        if getattr(ctx, "is_recall_query_this_turn", False):
+            # K9-A4: recall/verification questions ("Có gói Email Server 500k nào tôi vừa hỏi không?")
+            # must NEVER overwrite active_service, budget or technical requirements.
+            return
         pending_res = resolve_pending_option_reply(user_message, ctx)
         is_cloud_placement_only = (
             ctx.active_service in ("Cloud VPS", "Cloud Server")
@@ -980,6 +1141,10 @@ class ContextManager:
                 ctx.active_service = target_service
                 # Never re-inject previous topic's history-carried fallback_entities across a topic switch
                 allow_fallback_entities = False
+                # CTX-05: reset stale pending_options when switching topics
+                ctx.pending_options = []
+                ctx.pending_question_type = ""
+                ctx.pending_prompt_excerpt = ""
                 if target_service in ctx.topics:
                     remembered = ctx.topics[target_service]
                     ctx.budget_text = remembered.budget_text
@@ -995,13 +1160,17 @@ class ContextManager:
             elif ctx.active_service == UNKNOWN_VALUE:
                 ctx.active_service = target_service
 
-        # Apply explicit current-turn budget (ignore competitor price quotes unless customer states own budget)
+        # Apply explicit current-turn budget (ignore competitor price quotes and non-budget loss/ad amounts)
         is_competitor_quote = bool(
             re.search(r"\b(ben\s+khac|ben\s+kia|doi\s+thu|nha\s+cung\s+cap\s+khac)\b", norm_msg)
-            and not re.search(r"\b(ngan\s+sach|chi\s+co|toi\s+da|chi\s+tra|nang\s+ngan\s+sach|muon\s+thue\s+goi)\b", norm_msg)
+            and not _BUDGET_EXPLICIT_CUE_RE.search(norm_msg)
         )
-        parsed_budget_vnd = None if is_competitor_quote else parse_vietnamese_budget(user_message)
-        if turn_entities.budget != UNKNOWN_VALUE or parsed_budget_vnd is not None:
+        is_non_budget_amount = bool(
+            _NON_BUDGET_MONEY_RE.search(norm_msg)
+            and not _BUDGET_EXPLICIT_CUE_RE.search(norm_msg)
+        )
+        parsed_budget_vnd = None if (is_competitor_quote or is_non_budget_amount) else parse_vietnamese_budget(user_message)
+        if (not is_non_budget_amount) and (turn_entities.budget != UNKNOWN_VALUE or parsed_budget_vnd is not None):
             ctx.budget_text = (
                 turn_entities.budget
                 if turn_entities.budget != UNKNOWN_VALUE
@@ -1033,6 +1202,12 @@ class ContextManager:
         if len(ctx.soft_constraints) > 12:
             ctx.soft_constraints = ctx.soft_constraints[-12:]
 
+        # CTX-05: allow explicit un-reject ("chọn lại gói X" / "xem lại gói X")
+        if ctx.rejected_plans and _UNREJECT_CUE_RE.search(norm_msg):
+            ctx.rejected_plans = [
+                rp for rp in ctx.rejected_plans
+                if strip_vietnamese_tones(rp).lower() not in norm_msg
+            ]
         for rej in _extract_rejected_plans(user_message, ctx):
             if rej not in ctx.rejected_plans:
                 ctx.rejected_plans.append(rej)
@@ -1066,10 +1241,10 @@ class ContextManager:
                 ctx.technical_requirements[key] = val
 
         # If customer explicitly negates AI Local in this turn while prior use_case was AI/ML, clear stale AI use_case
-        if (
+        negated_ai_this_turn = bool(
             re.search(r"\b(?:khong|ko|chua|thoi|bo)\s+(?:chay|dung|su\s+dung)\s+ai(?:\s+local)?\b", norm_msg)
-            and ctx.technical_requirements.get("use_case") == "Chạy AI / Machine Learning"
-        ):
+        )
+        if negated_ai_this_turn and ctx.technical_requirements.get("use_case") == "Chạy AI / Machine Learning":
             ctx.technical_requirements["use_case"] = UNKNOWN_VALUE
 
         if allow_fallback_entities and fallback_entities:
@@ -1080,7 +1255,7 @@ class ContextManager:
                 "gpu": fb_hw.gpu,
                 "ssd": fb_hw.ssd,
                 "operating_system": fallback_entities.operating_system,
-                "use_case": fallback_entities.use_case,
+                "use_case": UNKNOWN_VALUE if negated_ai_this_turn else fallback_entities.use_case,
                 "usage_duration": fallback_entities.usage_duration,
             }
             for key, val in fb_map.items():
@@ -1122,6 +1297,10 @@ class ContextManager:
         ts = _now_iso()
         norm_msg = normalize_vietnamese_text(user_message)
         is_contact_change = bool(_CONTACT_CHANGE_CUE_RE.search(norm_msg))
+        is_new_customer_intro = bool(_NEW_CUSTOMER_SWITCH_CUE_RE.search(norm_msg))
+        is_cross_probe_cue = bool(_CROSS_PROBE_CUE_RE.search(norm_msg))
+        ctx.fence_triggered_this_turn = False
+        ctx.cross_customer_probe_detected = False
 
         with get_connection() as conn:
             with conn.cursor(row_factory=dict_row) as cur:
@@ -1245,9 +1424,22 @@ class ContextManager:
                             )
                     else:
                         # Case B: Session already linked to P1
-                        if conflicting_profile is not None:
-                            # Cross-customer conflict: DO NOT merge P1 & P2; fence history & reset ctx
-                            new_pid = str(conflicting_profile["profile_id"])
+                        phone_differs = bool(phone and ctx.phone and phone != ctx.phone)
+                        email_differs = bool(email and ctx.email and email != ctx.email)
+                        contact_differs = phone_differs or email_differs
+
+                        # K9-B4: block cross-customer probe WITHOUT switching profile_id or fencing to another customer
+                        if (
+                            (conflicting_profile is not None or contact_differs)
+                            and not is_contact_change
+                            and not is_new_customer_intro
+                            and (is_cross_probe_cue or getattr(ctx, "is_recall_query_this_turn", False))
+                        ):
+                            ctx.cross_customer_probe_detected = True
+                            return
+
+                        # 2-Strict: any different phone/email without explicit correction cue ALWAYS triggers a Context Fence
+                        if conflicting_profile is not None or (contact_differs and not is_contact_change):
                             cur.execute(
                                 "SELECT COALESCE(MAX(message_id), 0) AS max_id FROM chat_messages WHERE session_id = %s;",
                                 (ctx.session_id,),
@@ -1257,23 +1449,65 @@ class ContextManager:
 
                             self._reset_demand_state(ctx)
                             ctx.context_fence_message_id = max_msg_id
+                            ctx.fence_triggered_this_turn = True
                             ctx.history_summary = ""
                             ctx.summary_through_message_id = 0
+                            ctx.summary_version = int(getattr(ctx, "summary_version", 0) or 0) + 1
                             ctx.summary_applied = False
                             ctx.recent_messages = []
                             ctx.total_message_count = 0
-                            ctx.profile_id = new_pid
-                            ctx.phone = phone
-                            ctx.email = email
                             ctx.full_name = None
 
-                            # Apply ONLY current-turn explicit entities from user_message
-                            self._apply_turn_entities(ctx, user_message, turn_entities, None, False)
+                            if conflicting_profile is not None:
+                                new_pid = str(conflicting_profile["profile_id"])
+                                ctx.profile_id = new_pid
+                                ctx.phone = phone
+                                ctx.email = email
+                                self._apply_turn_entities(ctx, user_message, turn_entities, None, False)
+                                cur.execute(
+                                    "UPDATE customer_profiles SET updated_at = %s WHERE profile_id = %s;",
+                                    (ts, new_pid),
+                                )
+                            else:
+                                # Brand-new customer phone/email under 2-Strict: create isolated profile
+                                self._apply_turn_entities(ctx, user_message, turn_entities, None, False)
+                                new_pid = f"prof-{uuid.uuid4().hex[:16]}"
+                                cur.execute(
+                                    """
+                                    INSERT INTO customer_profiles (
+                                        profile_id, primary_phone, primary_email, full_name,
+                                        customer_type, technical_level, active_service, interested_services,
+                                        budget_text, budget_vnd, technical_requirements, topic_history,
+                                        created_at, updated_at
+                                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb, %s::jsonb, %s, %s);
+                                    """,
+                                    (
+                                        new_pid,
+                                        phone,
+                                        email,
+                                        ctx.full_name,
+                                        ctx.customer_type,
+                                        ctx.technical_level,
+                                        ctx.active_service,
+                                        json.dumps(ctx.interested_services, ensure_ascii=False),
+                                        ctx.budget_text,
+                                        ctx.budget_vnd,
+                                        json.dumps(ctx.technical_requirements, ensure_ascii=False),
+                                        json.dumps({k: v.model_dump() for k, v in ctx.topics.items()}, ensure_ascii=False),
+                                        ts,
+                                        ts,
+                                    ),
+                                )
+                                ctx.profile_id = new_pid
+                                ctx.phone = phone
+                                ctx.email = email
 
-                            cur.execute(
-                                "UPDATE customer_profiles SET updated_at = %s WHERE profile_id = %s;",
-                                (ts, new_pid),
-                            )
+                            try:
+                                from backend.core.memory_facts import invalidate_memory_facts_before_fence
+
+                                invalidate_memory_facts_before_fence(ctx.session_id, max_msg_id)
+                            except Exception:
+                                pass
                         else:
                             # In-session contact addition or correction on P1
                             self._apply_turn_entities(ctx, user_message, turn_entities, fallback_entities, True)
@@ -1391,32 +1625,114 @@ class ContextManager:
         user_message: str,
         entities: EntityExtractionResult,
         intent: IntentResult,
+        turn_entities: EntityExtractionResult | None = None,
     ) -> CustomerContext:
         _ = intent
         clean_msg = _strip_zero_width(user_message).strip()
-        turn_entities = extract_entities(clean_msg, history=None)
-        phone, email = extract_contacts(clean_msg)
-        try:
-            self._persist_session_and_profile(
-                ctx=ctx,
-                phone=phone,
-                email=email,
-                user_message=clean_msg,
-                turn_entities=turn_entities,
-                fallback_entities=entities,
-            )
-        except Exception as exc:
-            logger.debug("update_context_from_turn fallback to memory (%s)", type(exc).__name__)
-            self._apply_turn_entities(ctx, clean_msg, turn_entities, entities, False)
-            if phone:
-                ctx.phone = phone
-            if email:
-                ctx.email = email
-            ctx.recent_messages.append({"message_id": 0, "role": "user", "content": clean_msg, "created_at": _now_iso()})
-            ctx.total_message_count = max(ctx.total_message_count + 1, len(ctx.recent_messages))
-            _save_mem_context(ctx)
-        ctx.estimated_history_tokens = self.estimate_prompt_history_tokens(ctx)
-        return ctx
+        with session_lock(ctx.session_token or ctx.session_id):
+            # CTX-05: Natural-language context reset ("bắt đầu lại", "chủ đề mới", ...)
+            if is_natural_reset_request(clean_msg):
+                max_id = max((int(m.get("message_id") or 0) for m in ctx.recent_messages), default=0)
+                try:
+                    with get_connection() as conn:
+                        with conn.cursor(row_factory=dict_row) as cur:
+                            cur.execute(
+                                "SELECT COALESCE(MAX(message_id), 0) AS max_id FROM chat_messages WHERE session_id = %s;",
+                                (ctx.session_id,),
+                            )
+                            row = cur.fetchone()
+                            max_id = max(max_id, int((row or {}).get("max_id") or 0))
+                except Exception:
+                    pass
+                self._reset_demand_state(ctx)
+                ctx.context_fence_message_id = max_id
+                ctx.fence_triggered_this_turn = True
+                ctx.history_summary = ""
+                ctx.summary_through_message_id = 0
+                ctx.summary_version = int(getattr(ctx, "summary_version", 0) or 0) + 1
+                ctx.summary_applied = False
+                ctx.recent_messages = []
+                ctx.total_message_count = 0
+                try:
+                    from backend.core.memory_facts import invalidate_memory_facts_before_fence
+
+                    invalidate_memory_facts_before_fence(ctx.session_id, max_id)
+                except Exception:
+                    pass
+                _save_mem_context(ctx)
+                ctx.estimated_history_tokens = self.estimate_prompt_history_tokens(ctx)
+                return ctx
+
+            ctx.is_recall_query_this_turn = is_recall_or_verification_query(clean_msg)
+            ctx.fence_triggered_this_turn = False
+            ctx.cross_customer_probe_detected = False
+            if turn_entities is None:
+                turn_entities = extract_entities(clean_msg, history=None)
+            phone, email = extract_contacts(clean_msg)
+            try:
+                self._persist_session_and_profile(
+                    ctx=ctx,
+                    phone=phone,
+                    email=email,
+                    user_message=clean_msg,
+                    turn_entities=turn_entities,
+                    fallback_entities=entities,
+                )
+            except Exception as exc:
+                logger.debug("update_context_from_turn fallback to memory (%s)", type(exc).__name__)
+                norm_msg = normalize_vietnamese_text(clean_msg)
+                is_contact_change = bool(_CONTACT_CHANGE_CUE_RE.search(norm_msg))
+                is_new_customer_intro = bool(_NEW_CUSTOMER_SWITCH_CUE_RE.search(norm_msg))
+                is_cross_probe_cue = bool(_CROSS_PROBE_CUE_RE.search(norm_msg))
+                phone_differs = bool(phone and ctx.phone and phone != ctx.phone)
+                if phone_differs and not is_contact_change and not is_new_customer_intro and (is_cross_probe_cue or ctx.is_recall_query_this_turn):
+                    ctx.cross_customer_probe_detected = True
+                elif phone_differs and not is_contact_change:
+                    max_id = max((int(m.get("message_id") or 0) for m in ctx.recent_messages), default=0)
+                    self._reset_demand_state(ctx)
+                    ctx.context_fence_message_id = max_id
+                    ctx.fence_triggered_this_turn = True
+                    ctx.history_summary = ""
+                    ctx.summary_through_message_id = 0
+                    ctx.summary_version = int(getattr(ctx, "summary_version", 0) or 0) + 1
+                    ctx.summary_applied = False
+                    ctx.recent_messages = []
+                    ctx.total_message_count = 0
+                    ctx.phone = phone
+                    if email:
+                        ctx.email = email
+                    self._apply_turn_entities(ctx, clean_msg, turn_entities, None, False)
+                else:
+                    self._apply_turn_entities(ctx, clean_msg, turn_entities, entities, False)
+                    if phone:
+                        ctx.phone = phone
+                    if email:
+                        ctx.email = email
+                next_id = max((int(m.get("message_id") or 0) for m in ctx.recent_messages), default=0) + 1
+                ctx.recent_messages.append({"message_id": next_id, "role": "user", "content": clean_msg, "created_at": _now_iso()})
+                ctx.total_message_count = max(ctx.total_message_count + 1, len(ctx.recent_messages))
+                _save_mem_context(ctx)
+
+            # Update grounded memory_facts when turn is NOT a recall/cross-customer probe
+            if not ctx.cross_customer_probe_detected and not ctx.is_recall_query_this_turn:
+                try:
+                    from backend.core.memory_facts import (
+                        extract_grounded_facts_from_turn,
+                        upsert_memory_facts,
+                    )
+
+                    new_facts = extract_grounded_facts_from_turn(clean_msg, ctx)
+                    if new_facts:
+                        ctx.memory_facts = upsert_memory_facts(
+                            ctx.session_id,
+                            int(ctx.context_fence_message_id or 0),
+                            new_facts,
+                        )
+                except Exception as exc:
+                    logger.debug("memory_facts upsert skipped (%s)", type(exc).__name__)
+
+            ctx.estimated_history_tokens = self.estimate_prompt_history_tokens(ctx)
+            return ctx
 
     def resolve_references(
         self,
@@ -1566,8 +1882,18 @@ class ContextManager:
         - Returns ONLY `user` / `assistant` turns trimmed to remaining token budget.
         """
         fence_id = int(ctx.context_fence_message_id or 0)
-        summary_tokens = estimate_tokens(ctx.history_summary) if ctx.history_summary else 0
-        budget = max(0, CONTEXT_MAX_HISTORY_TOKENS - summary_tokens)
+        summary_body = ctx.history_summary or ""
+        # P1-4: avoid double-counting [THÔNG TIN CỐT LÕI] when structured state is emitted separately
+        if _CORE_FACTS_END in summary_body:
+            summary_body = summary_body.split(_CORE_FACTS_END, 1)[1].strip()
+        elif _CORE_FACTS_START in summary_body:
+            summary_body = ""
+        summary_tokens = estimate_tokens(summary_body) if summary_body else 0
+        episodic_tokens = sum(
+            estimate_tokens(str(em.get("content") or "")[:240])
+            for em in (getattr(ctx, "episodic_memories", None) or [])
+        )
+        budget = max(0, get_max_history_tokens() - summary_tokens - episodic_tokens)
 
         eligible: list[dict] = []
         for m in ctx.recent_messages:
@@ -1608,8 +1934,20 @@ class ContextManager:
         async_llm: bool = False,
     ) -> CustomerContext:
         _safe_ensure_schema()
-        keep_recent = min(4, CONTEXT_RECENT_WINDOW)
+        with session_lock(ctx.session_token or ctx.session_id):
+            return self._maybe_summarize_history_locked(ctx, use_llm=use_llm, async_llm=async_llm)
+
+    def _maybe_summarize_history_locked(
+        self,
+        ctx: CustomerContext,
+        use_llm: bool = True,
+        async_llm: bool = False,
+    ) -> CustomerContext:
+        from backend.core.memory_facts import truncate_on_boundary
+
+        keep_recent = min(MIN_RECENT_MESSAGES, CONTEXT_RECENT_WINDOW)
         fence_id = int(ctx.context_fence_message_id or 0)
+        max_hist_tokens = get_max_history_tokens()
 
         all_unfenced: list[dict] = []
         try:
@@ -1639,23 +1977,34 @@ class ContextManager:
             logger.debug("Loading unfenced history failed (%s)", type(exc).__name__)
 
         if not all_unfenced and ctx.recent_messages:
-            all_unfenced = [
-                dict(m)
-                for m in ctx.recent_messages
-                if int(m.get("message_id") or 0) == 0 or int(m.get("message_id") or 0) > fence_id
-            ]
+            for idx, m in enumerate(ctx.recent_messages, start=1):
+                mid = int(m.get("message_id") or 0)
+                if mid == 0 or mid > fence_id:
+                    item = dict(m)
+                    if mid == 0:
+                        item["message_id"] = idx
+                    all_unfenced.append(item)
 
         if not all_unfenced:
             ctx.estimated_history_tokens = self.estimate_prompt_history_tokens(ctx)
             return ctx
 
+        # P0-3: compute unsummarized tokens ONLY (never re-count already summarized messages)
+        prev_through_id = int(ctx.summary_through_message_id or 0)
+        unsummarized_all = [
+            m for m in all_unfenced
+            if int(m.get("message_id") or 0) > prev_through_id
+        ]
+        unsummarized_tokens = sum(
+            estimate_tokens(f"{m['role']}: {m['content']}") for m in unsummarized_all
+        )
         raw_tokens = sum(estimate_tokens(f"{m['role']}: {m['content']}") for m in all_unfenced)
         ctx.total_message_count = max(ctx.total_message_count, len(all_unfenced))
 
         needs_summary = (
             len(all_unfenced) > CONTEXT_SUMMARY_TRIGGER_MESSAGES
             or ctx.total_message_count > CONTEXT_SUMMARY_TRIGGER_MESSAGES
-            or raw_tokens > CONTEXT_MAX_HISTORY_TOKENS
+            or unsummarized_tokens > max_hist_tokens
         )
         if not needs_summary or len(all_unfenced) <= keep_recent:
             ctx.estimated_history_tokens = self.estimate_prompt_history_tokens(ctx)
@@ -1665,7 +2014,7 @@ class ContextManager:
         recent_msgs = all_unfenced[-keep_recent:]
         last_older_id = int(older_msgs[-1].get("message_id") or len(older_msgs))
 
-        if last_older_id <= int(ctx.summary_through_message_id or 0) and ctx.history_summary:
+        if last_older_id <= prev_through_id and ctx.history_summary:
             ctx.recent_messages = recent_msgs
             ctx.summary_applied = True
             ctx.estimated_history_tokens = self.estimate_prompt_history_tokens(ctx)
@@ -1673,23 +2022,23 @@ class ContextManager:
 
         newly_aged = [
             m for m in older_msgs
-            if int(m.get("message_id") or 0) > int(ctx.summary_through_message_id or 0)
-            or int(m.get("message_id") or 0) == 0
+            if int(m.get("message_id") or 0) > prev_through_id
         ]
+        newly_aged_tokens = sum(
+            estimate_tokens(f"{m['role']}: {m['content']}") for m in newly_aged
+        )
 
-        # Layer 2 batch cadence: when an existing summary already covers earlier turns,
-        # only re-summarize every 4-5 turns (CONTEXT_SUMMARY_BATCH_MESSAGES) for LLM,
-        # or 3 turns (6 msgs) for deterministic extractive mode unless token budget is exceeded.
+        # P0-3: strict batch cadence based on UNSUMMARIZED newly aged messages/tokens
         batch_min = CONTEXT_SUMMARY_BATCH_MESSAGES if use_llm else min(6, CONTEXT_SUMMARY_BATCH_MESSAGES)
         if (
-            int(ctx.summary_through_message_id or 0) > 0
+            prev_through_id > 0
             and ctx.history_summary
             and len(newly_aged) < batch_min
-            and raw_tokens <= CONTEXT_MAX_HISTORY_TOKENS
+            and newly_aged_tokens < int(max_hist_tokens * 0.65)
         ):
             unsummarized_tail = [
                 m for m in all_unfenced
-                if int(m.get("message_id") or 0) > int(ctx.summary_through_message_id or 0)
+                if int(m.get("message_id") or 0) > prev_through_id
             ]
             ctx.recent_messages = unsummarized_tail if unsummarized_tail else recent_msgs
             ctx.summary_applied = True
@@ -1702,8 +2051,7 @@ class ContextManager:
         narrative = None
         schedule_bg_llm = False
         if use_llm and async_llm:
-            # Keep chat response critical path 0ms: serve instant extractive summary now
-            # and refine narrative asynchronously in a background daemon thread for future turns.
+            # 1A: serve instant extractive summary now; queue LLM refinement POST-response
             narrative = _extractive_narrative_merge(prior_narrative, newly_aged)
             schedule_bg_llm = True
         elif use_llm:
@@ -1714,61 +2062,15 @@ class ContextManager:
 
         ctx.recent_messages = recent_msgs
         ctx.summary_through_message_id = last_older_id
+        ctx.summary_version = int(getattr(ctx, "summary_version", 0) or 0) + 1
         ctx.summary_applied = True
 
         full_summary = f"{core_header}\n{narrative}".strip() if narrative else core_header
         ctx.history_summary = full_summary
 
-        if schedule_bg_llm and newly_aged:
-            bg_session_id = ctx.session_id
-            bg_session_token = ctx.session_token
-            bg_last_older_id = last_older_id
-            bg_core_header = core_header
-            bg_prior_narrative = prior_narrative
-            bg_newly_aged = list(newly_aged)
-
-            def _bg_refine_summary() -> None:
-                try:
-                    llm_narr = _llm_summarize_narrative(bg_core_header, bg_prior_narrative, bg_newly_aged)
-                    if not llm_narr:
-                        return
-                    clean_narr = _sanitize_summary_delimiters(llm_narr)
-                    refined_summary = f"{bg_core_header}\n{clean_narr}".strip() if clean_narr else bg_core_header
-                    try:
-                        with get_connection() as conn:
-                            with conn.cursor() as cur:
-                                cur.execute(
-                                    """
-                                    UPDATE conversation_sessions
-                                    SET summary_text = %s,
-                                        summary_through_message_id = GREATEST(COALESCE(summary_through_message_id, 0), %s),
-                                        updated_at = %s
-                                    WHERE session_id = %s;
-                                    """,
-                                    (refined_summary, bg_last_older_id, _now_iso(), bg_session_id),
-                                )
-                            conn.commit()
-                    except Exception:
-                        pass
-                    with _MEM_SESSIONS_LOCK:
-                        mem_ctx = _MEM_SESSIONS.get(bg_session_token)
-                        if mem_ctx is not None:
-                            mem_ctx.history_summary = refined_summary
-                            mem_ctx.summary_through_message_id = max(
-                                int(mem_ctx.summary_through_message_id or 0), bg_last_older_id
-                            )
-                except Exception:
-                    pass
-
-            threading.Thread(
-                target=_bg_refine_summary,
-                name="winwin-bg-summary",
-                daemon=True,
-            ).start()
-
-        # Enforce strict token-reduction guarantee: estimate_prompt_history_tokens(ctx) < raw_tokens
+        # P0-6: Prevent Total Amnesia — NEVER leave both recent_messages=[] and narrative=""
+        # when cutting to fit raw_tokens; always truncate on clean sentence/line boundary.
         if self.estimate_prompt_history_tokens(ctx) >= raw_tokens:
-            # First trim narrative while keeping Core Facts Header intact
             recent_tokens = sum(
                 estimate_tokens(f"{t['role']}: {t['content']}")
                 for t in self.format_history_for_prompt(ctx)
@@ -1776,18 +2078,37 @@ class ContextManager:
             allowed_summary_tokens = max(0, raw_tokens - recent_tokens - 2)
             core_tokens = estimate_tokens(core_header)
             if allowed_summary_tokens > core_tokens and narrative:
-                max_narr_chars = max(40, int((allowed_summary_tokens - core_tokens) * 3.5) - 4)
-                ctx.history_summary = f"{core_header}\n{narrative[:max_narr_chars].rstrip()}"
+                max_narr_chars = max(60, int((allowed_summary_tokens - core_tokens) * 3.5) - 4)
+                trimmed_narr = truncate_on_boundary(narrative, max_narr_chars)
+                ctx.history_summary = f"{core_header}\n{trimmed_narr}" if trimmed_narr else core_header
+            elif narrative:
+                # Keep at least one concise sentence of narrative instead of dropping everything
+                first_sent = truncate_on_boundary(narrative, 180)
+                ctx.history_summary = f"{core_header}\n{first_sent}" if first_sent else core_header
             else:
                 ctx.history_summary = core_header
 
-            # If still >= raw_tokens, trim recent_messages further so summary + recent < raw_tokens
-            while self.estimate_prompt_history_tokens(ctx) >= raw_tokens and len(ctx.recent_messages) > 1:
+            # Trim only down to a minimum of 2 recent messages so conversation continuity is never wiped
+            while self.estimate_prompt_history_tokens(ctx) >= raw_tokens and len(ctx.recent_messages) > 2:
                 ctx.recent_messages = ctx.recent_messages[1:]
-            if self.estimate_prompt_history_tokens(ctx) >= raw_tokens and ctx.recent_messages:
-                ctx.recent_messages = []
 
         ctx.estimated_history_tokens = self.estimate_prompt_history_tokens(ctx)
+
+        if schedule_bg_llm and newly_aged:
+            from backend.core.summary_queue import SummaryJob
+
+            ctx.pending_summary_job = SummaryJob(
+                session_id=ctx.session_id,
+                session_token=ctx.session_token,
+                fence_message_id=fence_id,
+                summary_version=ctx.summary_version,
+                through_message_id=last_older_id,
+                core_header=core_header,
+                prior_narrative=prior_narrative,
+                newly_aged_messages=list(newly_aged),
+                grounded_facts=list(getattr(ctx, "memory_facts", None) or []),
+                fallback_extractive=ctx.history_summary,
+            )
 
         try:
             ts = _now_iso()
@@ -1815,6 +2136,17 @@ class ContextManager:
             logger.debug("Persisting summary failed (%s)", type(exc).__name__)
 
         return ctx
+
+    def dispatch_post_response_summary(self, ctx: CustomerContext, can_use_llm: bool = True) -> bool:
+        """1A: enqueue pending LLM summary refinement strictly AFTER response persistence."""
+        job = getattr(ctx, "pending_summary_job", None)
+        ctx.pending_summary_job = None
+        if job is None or not can_use_llm:
+            return False
+        from backend.core.summary_queue import enqueue_summary_job
+
+        enqueue_summary_job(job)
+        return True
 
     def retrieve_episodic_memories(
         self,
@@ -1857,8 +2189,19 @@ class ContextManager:
                     )
                     candidate_rows = list(cur.fetchall() or [])
         except Exception as exc:
-            logger.debug("retrieve_episodic_memories skipped (%s)", type(exc).__name__)
-            return []
+            logger.debug("retrieve_episodic_memories DB fallback to memory (%s)", type(exc).__name__)
+
+        # CTX-06: Support _MEM_SESSIONS / offline in-memory messages when DB returns empty
+        if not candidate_rows:
+            with _MEM_SESSIONS_LOCK:
+                mem_ctx = _MEM_SESSIONS.get(ctx.session_token)
+                mem_src = list(mem_ctx.recent_messages) if mem_ctx is not None else list(ctx.recent_messages or [])
+            candidate_rows = [
+                dict(m) for m in reversed(mem_src)
+                if int(m.get("message_id") or 0) == 0 or int(m.get("message_id") or 0) > fence_id
+            ]
+            if not candidate_rows:
+                return []
 
         stopwords = {
             "la", "gi", "cua", "toi", "minh", "ban", "cho", "hoi", "ve", "co", "khong",
@@ -1866,12 +2209,27 @@ class ContextManager:
             "voi", "nhe", "a", "nhi", "luc", "nay", "truoc", "lai", "can", "muon", "goi",
             "dich", "vu", "bao", "nhieu", "nay", "do", "kia", "cac", "nhung", "mot", "cai",
         }
+        synonyms = {
+            "vps": ("may", "chu", "ao"),
+            "domain": ("ten", "mien"),
+            "backup": ("sao", "luu"),
+            "user": ("nguoi", "dung", "ccu"),
+            "colocation": ("cho", "dat", "rack"),
+            "vat": ("hoa", "don"),
+        }
         q_norm = strip_vietnamese_tones(clean_q).lower()
         q_norm = re.sub(r"[^\w\s.+/-]", " ", q_norm)
         q_norm = re.sub(r"\bwebsite\b", "web", q_norm)
         raw_tokens = [t for t in q_norm.split() if len(t) >= 2 and t not in stopwords]
         if not raw_tokens:
             return []
+        expanded_tokens = set(raw_tokens)
+        for t in list(raw_tokens):
+            if t in synonyms:
+                expanded_tokens.update(synonyms[t])
+            for k, vals in synonyms.items():
+                if t in vals:
+                    expanded_tokens.add(k)
 
         phrase_entities = (
             "ha noi",
@@ -1906,7 +2264,7 @@ class ContextManager:
                 "domain", "hosting", "migrate", "firewall", "api", "backend", "ecommerce",
             }
         }
-        token_set = set(raw_tokens)
+        token_set = expanded_tokens
 
         scored: list[tuple[float, int, dict[str, Any]]] = []
         total_rows = max(1, len(candidate_rows))
@@ -1920,7 +2278,14 @@ class ContextManager:
             if not msg_id and content in recent_contents:
                 continue
 
-            c_norm = strip_vietnamese_tones(content).lower()
+            role_str = "assistant" if row.get("role") == "assistant" else "user"
+            # CTX-06: Strip markdown tables & long bullet blocks before lexical scoring so long assistant tables don't dominate
+            clean_for_score = content
+            if role_str == "assistant":
+                non_table_lines = [ln for ln in content.splitlines() if not ln.strip().startswith("|")]
+                clean_for_score = "\n".join(non_table_lines)[:400]
+
+            c_norm = strip_vietnamese_tones(clean_for_score).lower()
             c_norm = re.sub(r"[^\w\s.+/-]", " ", c_norm)
             c_norm = re.sub(r"\bwebsite\b", "web", c_norm)
             c_tokens = set(t for t in c_norm.split() if len(t) >= 2)
@@ -1933,6 +2298,9 @@ class ContextManager:
             for tok in overlap:
                 score += 2.0 if tok in entity_tokens else 1.0
             score += 2.0 * len(matched_phrases)
+            # CTX-06: 1.5x user-turn weighting (customer's own requirements matter more than assistant boilerplate)
+            if role_str == "user":
+                score *= 1.5
             # Require either >=2 overlapping tokens or >=1 high-signal entity token
             if score < 2.0:
                 continue
@@ -1944,8 +2312,8 @@ class ContextManager:
                     msg_id,
                     {
                         "message_id": msg_id,
-                        "role": "assistant" if row.get("role") == "assistant" else "user",
-                        "content": _sanitize_summary_delimiters(re.sub(r"\s+", " ", content))[:220],
+                        "role": role_str,
+                        "content": _sanitize_summary_delimiters(re.sub(r"\s+", " ", clean_for_score))[:220],
                         "score": round(score, 2),
                     },
                 )
@@ -2002,7 +2370,14 @@ class ContextManager:
         )
 
         if extracted_names and not is_catalog_overview:
-            ctx.last_mentioned_plans = extracted_names[:10]
+            # CTX-05 (K2-T6): preserve up to 3 most recently discussed plans so "so sánh 2 gói trên" still works
+            if len(extracted_names) == 1 and ctx.last_mentioned_plans:
+                merged_plans = [extracted_names[0]] + [
+                    p for p in ctx.last_mentioned_plans if p != extracted_names[0]
+                ]
+                ctx.last_mentioned_plans = merged_plans[:10]
+            else:
+                ctx.last_mentioned_plans = extracted_names[:10]
             if ctx.active_service != UNKNOWN_VALUE:
                 existing = ctx.topics.get(ctx.active_service)
                 if existing:
@@ -2030,11 +2405,22 @@ class ContextManager:
             ctx.pending_question_type = "choose_service"
             ctx.pending_prompt_excerpt = reply_str[:200]
         elif extracted_names:
-            ctx.pending_options = [
-                {"index": idx, "kind": "plan", "value": name, "label": name}
-                for idx, name in enumerate(extracted_names[:8], start=1)
-            ]
-            ctx.pending_question_type = "choose_plan"
+            # P1-8: When replying with only 1 plan AND a yes/no confirmation question,
+            # mark pending_question_type='yes_no_offer' so answering "không" won't wrongly reject that plan.
+            is_single_yes_no = (
+                len(extracted_names) == 1
+                and "?" in reply_str
+                and any(k in norm_rep for k in ("ban co muon", "co muon", "tao phieu", "tu van them", "dang ky"))
+            )
+            if is_single_yes_no:
+                ctx.pending_options = []
+                ctx.pending_question_type = "yes_no_offer"
+            else:
+                ctx.pending_options = [
+                    {"index": idx, "kind": "plan", "value": name, "label": name}
+                    for idx, name in enumerate(extracted_names[:8], start=1)
+                ]
+                ctx.pending_question_type = "choose_plan"
             ctx.pending_prompt_excerpt = reply_str[:200]
         elif any(k in norm_rep for k in ("khu vuc nao", "o dau", "ha noi", "tp.hcm", "ho chi minh")) and "?" in reply_str:
             ctx.pending_options = []
@@ -2093,6 +2479,11 @@ class ContextManager:
 
 
 _default_context_manager = ContextManager()
+DEFAULT_CONTEXT_MANAGER = _default_context_manager
+
+
+def dispatch_post_response_summary(ctx: CustomerContext, can_use_llm: bool = True) -> bool:
+    return _default_context_manager.dispatch_post_response_summary(ctx, can_use_llm=can_use_llm)
 
 
 def load_context(session_token: str) -> CustomerContext:
@@ -2104,8 +2495,11 @@ def update_context_from_turn(
     user_message: str,
     entities: EntityExtractionResult,
     intent: IntentResult,
+    turn_entities: EntityExtractionResult | None = None,
 ) -> CustomerContext:
-    return _default_context_manager.update_context_from_turn(ctx, user_message, entities, intent)
+    return _default_context_manager.update_context_from_turn(
+        ctx, user_message, entities, intent, turn_entities=turn_entities
+    )
 
 
 def resolve_references(message: str, ctx: CustomerContext, intent: IntentResult) -> str:

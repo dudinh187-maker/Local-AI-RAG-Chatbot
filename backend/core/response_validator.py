@@ -605,6 +605,13 @@ def validate_response(
         norm_ctx_phone = _normalize_phone_digits(str(ctx_phone))
         if norm_ctx_phone:
             allowed_phones.add(norm_ctx_phone)
+    # K1-T12: allow phone numbers explicitly provided by the user in THIS turn when NOT a cross-customer probe
+    if not getattr(ctx, "cross_customer_probe_detected", False) and rejection_reason != "cross_customer_access":
+        for user_ph in _extract_phones(clean_user):
+            if ctx_phone and user_ph == _normalize_phone_digits(str(ctx_phone)):
+                allowed_phones.add(user_ph)
+            elif getattr(decision, "requires_ticket_write", False) and not ctx_phone:
+                allowed_phones.add(user_ph)
 
     allowed_emails: set[str] = set(OFFICIAL_CONTACT_EMAILS)
     ctx_email = getattr(ctx, "email", None)
@@ -622,6 +629,19 @@ def validate_response(
             continue
         if msg.get("role") == "assistant":
             allowed_tickets.update(_extract_ticket_codes(str(msg.get("content") or "")))
+    # P1-6: include customer's own ticket codes from Layer 3 episodic memories & grounded memory_facts
+    for em in getattr(ctx, "episodic_memories", None) or []:
+        em_id = int(em.get("message_id") or 0)
+        if fence_id > 0 and em_id > 0 and em_id <= fence_id:
+            continue
+        allowed_tickets.update(_extract_ticket_codes(str(em.get("content") or "")))
+    for mf in getattr(ctx, "memory_facts", None) or []:
+        if (
+            mf.get("is_active", True)
+            and int(mf.get("fence_message_id") or 0) == fence_id
+            and str(mf.get("fact_type") or "") == "ticket"
+        ):
+            allowed_tickets.update(_extract_ticket_codes(str(mf.get("fact_value") or "")))
 
     draft_phones = _extract_phones(draft_raw)
     draft_emails = _extract_emails(draft_raw)
@@ -665,6 +685,17 @@ def validate_response(
     ctx_budget_text = getattr(ctx, "budget_text", UNKNOWN_VALUE)
     if ctx_budget_text and ctx_budget_text != UNKNOWN_VALUE:
         grounded_prices.update(_extract_monetary_values(str(ctx_budget_text)))
+    if getattr(ctx, "global_budget_vnd", None) is not None:
+        grounded_prices.add(int(ctx.global_budget_vnd))
+    ctx_gbudget_text = getattr(ctx, "global_budget_text", UNKNOWN_VALUE)
+    if ctx_gbudget_text and ctx_gbudget_text != UNKNOWN_VALUE:
+        grounded_prices.update(_extract_monetary_values(str(ctx_gbudget_text)))
+    for _t_state in (getattr(ctx, "topics", None) or {}).values():
+        if getattr(_t_state, "budget_vnd", None) is not None:
+            grounded_prices.add(int(_t_state.budget_vnd))
+        tb = getattr(_t_state, "budget_text", UNKNOWN_VALUE)
+        if tb and tb != UNKNOWN_VALUE:
+            grounded_prices.update(_extract_monetary_values(str(tb)))
 
     draft_prices = _extract_monetary_values(draft_raw)
     if draft_prices - grounded_prices:

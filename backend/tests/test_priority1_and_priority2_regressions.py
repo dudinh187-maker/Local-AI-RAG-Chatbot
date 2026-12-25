@@ -118,8 +118,14 @@ class TestPriority1AndPriority2Regressions(unittest.TestCase):
             self.assertTrue(out_ctx.summary_applied)
             self.assertTrue(bool(out_ctx.history_summary))
             self.assertLess(elapsed_ms, 45.0)
+            self.assertIsNotNone(out_ctx.pending_summary_job)
 
-            # Background thread completes and uses compact num_ctx=1024
+            # 1A: dispatch post-response summary queue strictly after response critical path
+            from backend.core.context_manager import DEFAULT_CONTEXT_MANAGER
+
+            DEFAULT_CONTEXT_MANAGER.dispatch_post_response_summary(out_ctx, can_use_llm=True)
+
+            # Background queue worker completes and uses compact num_ctx=1024
             self.assertTrue(bg_done.wait(timeout=2.0))
             self.assertEqual(captured_ctx_num[0], 1024)
 
