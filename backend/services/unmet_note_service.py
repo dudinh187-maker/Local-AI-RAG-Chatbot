@@ -89,10 +89,10 @@ _TECH_CONSULTATION_REGION_RAW_RE = re.compile(
     r"\bhay\s+(?:nhật(?:\s+bản)?|mỹ|châu\s+âu)\b"
 )
 _EDUCATIONAL_CONCEPT_RE = re.compile(
-    r"\b(la\s+gi|khac\s+gi|khac\s+nhau|so\s+sanh|phan\s+biet|uu\s+nhuoc\s+diem|nguyen\s+ly)\b"
+    r"\b(la\s+gi|khac\s+gi|khac\s+nhau|so\s+sanh|phan\s+biet|uu\s+nhuoc\s+diem|nguyen\s+ly|nen\s+(?:dung|chon)\s+.+\s+hay\s+)\b"
 )
 _PURCHASE_OR_AVAILABILITY_CUE_RE = re.compile(
-    r"\b(ben\s+ban\s+co|co\s+ban|co\s+cung\s+cap|co\s+cho\s+thue|muon\s+(?:thue|mua|dung|dang\s+ky)|thue|mua|bang\s+gia|gia\s+re|thi\s+sao)\b"
+    r"\b(ben\s+ban\s+co|co\s+ban|co\s+cung\s+cap|co\s+cho\s+thue|muon\s+(?:thue|mua|dung|dang\s+ky)|can\s+(?:thue|mua)|bang\s+gia|gia\s+re|thi\s+sao)\b"
 )
 
 

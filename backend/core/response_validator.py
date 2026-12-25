@@ -379,8 +379,13 @@ def _check_catalog_specs(draft_answer: str, sql_plans: list[dict]) -> bool:
     current_plan: dict | None = None
     for seg in segments:
         norm_seg = strip_vietnamese_tones(_strip_invisible_unicode(seg)).lower()
-        # Skip multi-plan tier range descriptions (e.g., "SSD Cloud VPS A – B", "C – F")
+        # Skip primary spec checks on multi-plan tier range descriptions (e.g., "SSD Cloud VPS A – B", "C – F"),
+        # EXCEPT still catch fabricated bonus RAM claims on plan families with 0 bonus RAM (e.g. VPS Global A - B)!
         if re.search(r"\b[a-f]\s*[-–]\s*[a-f]\b", norm_seg):
+            range_hits = _find_plan_mentions_in_segment(norm_seg, catalog_entries)
+            if range_hits and re.search(r"(?:tang(?:\s+them)?|\+)\s*\d+(?:[.,]\d+)?\s*gb(?:\s*ram)?(?![a-z0-9])", norm_seg):
+                if any(float(h[2].get("ram_bonus_gb") or 0) <= 0 for h in range_hits):
+                    return False
             current_plan = None
             continue
         hits = _find_plan_mentions_in_segment(norm_seg, catalog_entries)
@@ -623,16 +628,27 @@ def validate_response(
         allowed_emails.add(str(ctx_email).strip().lower())
     # BST-01: Illustrative example emails quoted verbatim from approved RAG docs (e.g. tenemail@gmail.com)
     # are educational content, never another customer's PII.
+    # SECURITY: Never allow generic local-parts like "user@" or "email@" on arbitrary real domains!
     for src in sources:
         allowed_emails.update(_extract_emails(str(src.get("text") or "")))
+    _placeholder_domains = {
+        "example.com",
+        "example.org",
+        "example.net",
+        "tenmien.com",
+        "tenmien.vn",
+        "tenmiendoanhnghiep.com",
+        "tenmiendoanhnghiep.vn",
+        "company.com",
+        "domain.com",
+        "congty.com",
+        "congty.vn",
+    }
+    _placeholder_public_domains = {"gmail.com", "yahoo.com", "outlook.com", "hotmail.com"}
     for _ph_email in _extract_emails(draft_raw):
         local_part, _, dom_part = _ph_email.partition("@")
-        if local_part in ("tenemail", "email", "example", "tenban", "yourname", "user") or dom_part in (
-            "example.com",
-            "tenmien.com",
-            "tenmien.vn",
-            "company.com",
-            "domain.com",
+        if dom_part in _placeholder_domains or (
+            local_part in ("tenemail", "tenban", "yourname") and dom_part in _placeholder_public_domains
         ):
             allowed_emails.add(_ph_email)
 
@@ -768,11 +784,20 @@ def validate_response(
         # "no plan fits under budget X" even though SQL already returned valid plans <= X!
         from backend.services.sql_service import format_plan_line, format_vnd, parse_vietnamese_budget
 
-        explicit_budget = parse_vietnamese_budget(clean_user)
-        if explicit_budget is not None and plans:
+        rejected_set = {
+            strip_vietnamese_tones(str(rp)).lower().strip()
+            for rp in (getattr(ctx, "rejected_plans", None) or [])
+            if str(rp or "").strip()
+        }
+        effective_budget = parse_vietnamese_budget(clean_user)
+        if effective_budget is None and getattr(ctx, "budget_vnd", None) is not None:
+            effective_budget = int(ctx.budget_vnd)
+        if effective_budget is not None and plans:
             fitting_plans = [
                 p for p in plans
-                if p.get("price_vnd") is not None and int(p["price_vnd"]) <= int(explicit_budget)
+                if p.get("price_vnd") is not None
+                and int(p["price_vnd"]) <= int(effective_budget)
+                and strip_vietnamese_tones(str(p.get("plan_name") or "")).lower().strip() not in rejected_set
             ]
             if fitting_plans and re.search(
                 r"\b("
@@ -783,7 +808,7 @@ def validate_response(
                 draft_norm,
             ):
                 repaired = (
-                    f"Với ngân sách **{format_vnd(explicit_budget)} ₫/tháng**, "
+                    f"Với ngân sách **{format_vnd(effective_budget)} ₫/tháng**, "
                     f"hiện có **{len(fitting_plans)} gói** phù hợp trong hệ thống 168winwin:\n"
                     + "\n".join(format_plan_line(p) for p in fitting_plans[:5])
                 )
@@ -796,11 +821,6 @@ def validate_response(
                 )
 
         # BST-03/CTX-04 (K4-T5): Enforce rejected_plans hard constraint even when 3B LLM hallucinates a rejected plan name
-        rejected_set = {
-            strip_vietnamese_tones(str(rp)).lower().strip()
-            for rp in (getattr(ctx, "rejected_plans", None) or [])
-            if str(rp or "").strip()
-        }
         if rejected_set and plans and action in ("consult_service", "query_database"):
             mentioned_rejected = [
                 rp for rp in rejected_set
@@ -825,17 +845,38 @@ def validate_response(
                         fallback_category=None,
                     )
 
-        # BST-03: Strip stray CJK/Chinese characters if a small multilingual LLM (qwen2.5:3b) leaks them
+        # BST-03: Strip stray CJK/Chinese characters line-by-line (preserve newlines & Vietnamese decimal/thousands dots like 86.000)
         final_clean = draft_raw
         if re.search(r"[\u4e00-\u9fff]", final_clean):
-            cleaned_sentences = [
-                seg for seg in re.split(r"(?<=[.!?\n])\s*", final_clean)
-                if seg.strip() and not re.search(r"[\u4e00-\u9fff]", seg)
-            ]
-            if cleaned_sentences:
-                final_clean = " ".join(s.strip() for s in cleaned_sentences).strip()
-            else:
-                final_clean = re.sub(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+", "", final_clean).strip()
+            cleaned_lines: list[str] = []
+            for raw_line in final_clean.splitlines():
+                if not re.search(r"[\u4e00-\u9fff]", raw_line):
+                    cleaned_lines.append(raw_line)
+                    continue
+                stripped_line = re.sub(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+", " ", raw_line)
+                stripped_line = re.sub(r"[ \t]{2,}", " ", stripped_line).strip()
+                # Keep line if meaningful Vietnamese/ASCII content remains (e.g. a plan/price line with 1 stray char)
+                vi_letters = len(re.findall(r"[A-Za-zÀ-ỹ0-9]", stripped_line))
+                if vi_letters >= 10:
+                    cleaned_lines.append(stripped_line)
+            rebuilt = "\n".join(cleaned_lines).strip()
+            final_clean = rebuilt or re.sub(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+", "", final_clean).strip()
+
+        # Strip contradictory NOT_FOUND preamble when substantive grounded SQL/RAG content immediately follows (K5-T1/K9-A1/B1/B2)
+        if plans or sources:
+            _nf_prefix_re = re.compile(
+                r"^\s*Xin lỗi,\s*tôi chưa tìm thấy đủ thông tin để trả lời câu hỏi này\.?\s+",
+                re.IGNORECASE,
+            )
+            m_nf = _nf_prefix_re.match(final_clean)
+            if m_nf:
+                remainder = final_clean[m_nf.end():].strip()
+                if len(remainder) >= 40:
+                    remainder = re.sub(r"^Tuy nhiên,\s*", "", remainder, flags=re.IGNORECASE).strip()
+                    if remainder and remainder[0].islower():
+                        remainder = remainder[0].upper() + remainder[1:]
+                    final_clean = remainder
+
         return ValidationResult(
             is_valid=True,
             violations=[],
@@ -843,6 +884,70 @@ def validate_response(
             replaced=final_clean != draft_raw,
             fallback_category=None,
         )
+
+    # Grounded promotion repair (K2-T4): if small 3B LLM conflated another plan's RAM bonus into a plan
+    # that has no RAM bonus (only violation is mismatched_spec on a promotion query), rebuild a 100% grounded
+    # promotion answer verbatim from SQL plan record + retrieved promotion.md payment-cycle lines.
+    if (
+        "mismatched_spec" in violations
+        and set(violations).issubset({"mismatched_spec", "fabricated_policy"})
+        and plans
+        and sources
+        and re.search(r"\b(khuyen\s*mai|uu\s*dai)\b", user_norm)
+    ):
+        primary_plan = plans[0]
+        p_name = str(primary_plan.get("plan_name") or "").strip()
+        p_code = str(primary_plan.get("plan_code") or "").strip()
+        p_promo = str(primary_plan.get("promotion") or "").strip()
+        is_global_vps = "global" in strip_vietnamese_tones(p_name).lower()
+        p_cat = str(primary_plan.get("service_category") or "").upper()
+        _cat_hdr_kw = {
+            "CLOUD_VPS": ("cloud vps", "vps global"),
+            "CLOUD_SERVER": ("cloud server",),
+            "CLOUD_GPU": ("cloud gpu",),
+            "DEDICATED_SERVER": ("dedicated", "may chu rieng"),
+            "GPU_SERVER": ("gpu server", "dedicated"),
+            "EMAIL_SERVER": ("email",),
+            "COLOCATION": ("colocation", "cho dat"),
+        }.get(p_cat, ())
+        cycle_lines: list[str] = []
+        seen_cycle: set[str] = set()
+        for src in sources:
+            if "promotion" not in str(src.get("file_name") or "").lower():
+                continue
+            src_lines = str(src.get("text") or "").splitlines()
+            hdr_norm = strip_vietnamese_tones(src_lines[0]).lower() if src_lines else ""
+            if _cat_hdr_kw and hdr_norm.startswith("[") and not any(k in hdr_norm for k in _cat_hdr_kw):
+                continue
+            for raw_ln in src_lines:
+                ln = raw_ln.strip()
+                ln_norm = strip_vietnamese_tones(ln).lower()
+                if not ln.startswith("-"):
+                    continue
+                if is_global_vps and "ssd cloud vps" in ln_norm:
+                    continue
+                if re.search(r"\b(thanh\s+toan\s+truoc|tra\s+truoc|12\s+thang|6\s+thang|24\s+thang)\b", ln_norm):
+                    if ln_norm not in seen_cycle:
+                        seen_cycle.add(ln_norm)
+                        cycle_lines.append(ln)
+        if p_promo or cycle_lines:
+            repaired_parts = [f"Thông tin ưu đãi áp dụng cho gói **{p_name}** (Mã: {p_code}):"]
+            if p_promo:
+                repaired_parts.append(f"- **Ưu đãi riêng theo gói:** {p_promo}")
+            else:
+                repaired_parts.append(
+                    "- **Ưu đãi tài nguyên riêng theo gói:** Gói này hiện không áp dụng tặng thêm RAM riêng trong bảng giá."
+                )
+            if cycle_lines:
+                repaired_parts.append("- **Ưu đãi thanh toán chu kỳ dài theo chính sách 168winwin:**")
+                repaired_parts.extend(cycle_lines[:4])
+            return ValidationResult(
+                is_valid=True,
+                violations=[],
+                final_answer="\n".join(repaired_parts),
+                replaced=True,
+                fallback_category=None,
+            )
 
     fallback_category = _select_fallback_category(violations)
     safe_answer = _FALLBACK_MESSAGES[fallback_category]

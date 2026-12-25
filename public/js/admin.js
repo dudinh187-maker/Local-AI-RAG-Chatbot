@@ -803,14 +803,17 @@
     const currentLastMsgId = lastMsgObj ? lastMsgObj.id : 0;
     const cached = cachedSummaries.get(session.sessionId);
     const cacheIsFresh = cached && (!currentLastMsgId || !cached.lastMessageId || cached.lastMessageId === currentLastMsgId);
+    const origBtnLabel = summarizeChatBtn?.querySelector('span');
     if (cacheIsFresh && chatSummaryBox) {
       chatSummaryModel.textContent = `Tóm tắt hội thoại (${cached.model}${cached.cached ? ' · cache' : ''})`;
       chatSummaryText.textContent = cached.summary;
       chatSummaryExtracted.textContent = cached.extractedInfo;
       chatSummaryActions.textContent = cached.nextActions;
       chatSummaryBox.hidden = false;
+      if (origBtnLabel) origBtnLabel.textContent = 'Tóm tắt lại';
     } else if (chatSummaryBox) {
       chatSummaryBox.hidden = true;
+      if (origBtnLabel) origBtnLabel.textContent = 'Tóm tắt bằng Ollama AI';
     }
 
     chatThreadMessages.innerHTML = '';
@@ -970,12 +973,15 @@
       showToast('Lỗi kết nối khi gọi dịch vụ tóm tắt Ollama.');
     } finally {
       summarizeChatBtn.disabled = false;
-      if (origLabel) origLabel.textContent = forceRefresh ? 'Tóm tắt lại' : 'Tóm tắt bằng Ollama AI';
+      const boxVisible = Boolean(chatSummaryBox && !chatSummaryBox.hidden);
+      if (origLabel) origLabel.textContent = boxVisible ? 'Tóm tắt lại' : 'Tóm tắt bằng Ollama AI';
     }
   });
 
   closeSummaryBtn?.addEventListener('click', () => {
     if (chatSummaryBox) chatSummaryBox.hidden = true;
+    const origBtnLabel = summarizeChatBtn?.querySelector('span');
+    if (origBtnLabel) origBtnLabel.textContent = 'Tóm tắt bằng Ollama AI';
   });
 
   /* --------------------------------------------------------------------------

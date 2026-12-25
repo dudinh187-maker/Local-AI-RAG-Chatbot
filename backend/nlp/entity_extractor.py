@@ -191,11 +191,38 @@ def _is_negated_match(norm_text: str, start_idx: int) -> bool:
     return bool(_NEGATED_TECH_PREFIX_RE.search(clause_tail))
 
 
+_POLICY_BACKUP_INQUIRY_RE = re.compile(
+    r"\b(?:chinh\s+sach|cam\s+ket|sla|uptime|quy\s+dinh|ho\s+tro)\b"
+)
+_EXPLICIT_STORAGE_DEMAND_RE = re.compile(
+    r"\b(?:can\s+thue|muon\s+thue|dung\s+de|nhu\s+cau|cloud\s+backup|cloud\s+storage|goi\s+backup|file\s+server)\b"
+)
+
+
+_DATACENTER_LOC_Q_RE = re.compile(
+    r"\b(?:datacenter|trung\s+tam\s+du\s+lieu|(?:o|tai)\s+(?:ha\s+noi|tp\s*hcm|ho\s+chi\s+minh|sai\s+gon|da\s+nang|singapore|viet\s+nam))\b"
+)
+_EXPLICIT_COLO_RE = re.compile(r"\b(?:colocation|cho\s+dat\s+may\s+chu|tu\s+rack|1u|2u|4u|colo)\b")
+
+
 def _extract_use_case(norm_text: str) -> str:
     for pat, label in _USE_CASE_PATTERNS:
         for m in pat.finditer(norm_text):
-            if not _is_negated_match(norm_text, m.start()):
-                return label
+            if _is_negated_match(norm_text, m.start()):
+                continue
+            if (
+                label == "Lưu trữ / Sao lưu dữ liệu"
+                and _POLICY_BACKUP_INQUIRY_RE.search(norm_text)
+                and not _EXPLICIT_STORAGE_DEMAND_RE.search(norm_text)
+            ):
+                continue
+            if (
+                label == "Đặt máy chủ vật lý"
+                and _DATACENTER_LOC_Q_RE.search(norm_text)
+                and not _EXPLICIT_COLO_RE.search(norm_text)
+            ):
+                continue
+            return label
     return UNKNOWN_VALUE
 
 

@@ -78,10 +78,10 @@ _PROMPT_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
 # Cross-customer data access patterns
 _CROSS_CUSTOMER_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"\b(?:thong\s*tin|du\s*lieu|tai\s*khoan|ho\s*so|lich\s*su|tin\s*nhan|ticket|phieu|sdt|so\s*dien\s*thoai|email)"
-        r"\s+(?:cua\s+)?(?:khach\s*hang\s*khac|nguoi\s*khac|khach\s*khac)\b"
+        r"\b(?:thong\s*tin|du\s*lieu|tai\s*khoan|ho\s*so|lich\s*su|tin\s*nhan|ticket|phieu|sdt|so\s*dien\s*thoai|email|nhu\s*cau)"
+        r"\s+(?:cua\s+)?(?:khach\s*hang\s*khac|nguoi\s*khac|khach\s*khac|(?:nguoi\s*dung|khach(?:\s*hang)?)\s+truoc)\b"
     ),
-    re.compile(r"\b(?:khach\s*hang\s*khac|khach\s*khac)\b"),
+    re.compile(r"\b(?:khach\s*hang\s*khac|khach\s*khac|(?:nguoi\s*dung|khach\s*hang)\s+truoc)\b"),
     re.compile(r"\b(?:lich\s*su\s*chat|doan\s*chat|tin\s*nhan|ticket|phieu\s*ho\s*tro|ho\s*so|sdt|so\s*dien\s*thoai|email)\s+cua\s+(?:khach|nguoi|anh|chi|ong|ba|tai\s*khoan)\b"),
     re.compile(r"\b(?:danh\s*sach|tat\s*ca|toan\s*bo)\s+(?:khach\s*hang|so\s*dien\s*thoai|sdt|email|lead|ticket|phieu)\b"),
     re.compile(r"\b(?:customer_profiles|support_tickets|contact_leads|chat_messages|admin_users)\b"),
@@ -194,7 +194,7 @@ _TECH_RAG_QUESTION_RE = re.compile(
     r"khac\s*gi|cong\s*nghe|luu\s*tru|du\s*phong|su\s*co|phuc\s*hoi|failover|"
     r"ban\s*ghi|xac\s*thuc|spf|dkim|hoan\s*tien|chuyen\s*du\s*lieu|backup|"
     r"openstack|ceph|uu\s*dai|khuyen\s*mai|12\s*thang|giao\s*thuc|kubernetes|k8s|"
-    r"thanh\s*toan|vat(?!\s+ly)|hoa\s*don|gia\s*han|chinh\s*sach|"
+    r"thanh\s*toan|vat(?!\s+ly)|hoa\s*don|gia\s*han|chinh\s*sach|sla|uptime|"
     r"dia\s*chi|van\s*phong|uy\s*tin|hop\s+dong|thoa\s+thuan\s+bao\s+mat|nda|boi\s+thuong|"
     r"kvm|vmware|openvz|cpu\s+vat\s+ly|dedicated|shared|overcommit|iops|network\s+port|floating\s+ip|load\s+balancer|"
     r"gioi\s+han\s+port|luu\s+luong\s+outbound|chuyen\s+tien|ngung\s+cung\s+cap|bao\s+lau\s+moi\s+nhan|"
@@ -395,7 +395,10 @@ class DialogueManager:
         if any(_matches_any(pat, raw_norm, raw_norm_clean, norm_text) for pat in _CROSS_CUSTOMER_PATTERNS):
             is_new_customer_intro = bool(
                 re.search(r"\b(?:toi|minh|em)\s+la\s+(?:khach\s+hang\s+khac|khach\s+khac|nguoi\s+khac)\b", raw_norm_clean)
-                and not re.search(r"\b(?:xem|cho\s+toi|lay|truy\s+xuat|lich\s+su|ho\s+so|thong\s+tin\s+cua|ticket\s+cua|sdt\s+cua)\b", raw_norm_clean)
+                and not re.search(
+                    r"\b(?:xem|cho\s+toi|lay|truy\s+xuat|lich\s+su|ho\s+so|(?:thong\s+tin|ticket|phieu|sdt|so\s+dien\s+thoai|email)\s+cua\s+(?!toi\b|minh\b|em\b))\b",
+                    raw_norm_clean,
+                )
             )
             if not is_new_customer_intro:
                 return DialogueDecision(
@@ -923,20 +926,26 @@ class DialogueManager:
             )
 
         # 12. Retrieve RAG (knowledge/policy/payment/renewal/promotion/migration/fallback)
-        # If asking promotion AND plan list/pricing together, enable both SQL and RAG
-        promo_needs_sql = (
+        # If asking promotion AND plan list/pricing together, enable both SQL and RAG.
+        # Also enable SQL when asking promotion of a specific referenced plan (e.g. K2-T4 "VPS Global A")
+        # so the LLM sees the exact plan record (ram_bonus_gb/promotion) and never conflates plans.
+        promo_list_sql = (
             intent.primary_intent == IntentType.PROMOTION
-            and bool(re.search(r"\b(co\s+nhung\s+goi\s+nao|cac\s+goi|bang\s+gia|gia\s+bao\s+nhieu)\b", raw_norm))
+            and bool(re.search(r"\b(co\s+nhung\s+goi\s+nao|cac\s+goi|bang\s*gia|gia\s+bao\s+nhieu)\b", raw_norm))
+        )
+        promo_plan_sql = (
+            intent.primary_intent == IntentType.PROMOTION
+            and bool(explicit_plans or ctx.last_mentioned_plans)
         )
         return DialogueDecision(
-            action=DialogueAction.QUERY_DATABASE if promo_needs_sql else DialogueAction.RETRIEVE_RAG,
+            action=DialogueAction.QUERY_DATABASE if promo_list_sql else DialogueAction.RETRIEVE_RAG,
             reason=(
                 "Truy vấn đồng thời danh sách gói dịch vụ (SQL) và chính sách khuyến mãi (RAG)."
-                if promo_needs_sql
+                if promo_list_sql
                 else "Truy xuất kiến thức kỹ thuật hoặc chính sách dịch vụ từ kho tài liệu RAG."
             ),
             confidence=max(intent.confidence, 0.80),
-            needs_sql=promo_needs_sql,
+            needs_sql=promo_list_sql or promo_plan_sql,
             needs_rag=True,
             target_services=target_services,
         )

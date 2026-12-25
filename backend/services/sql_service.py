@@ -149,7 +149,10 @@ def _detect_all_extended_categories(norm_str: str) -> list[str]:
         cats.append("CLOUD_STORAGE")
     if re.search(r"\bcloud\s*backup\b", norm_str):
         cats.append("CLOUD_BACKUP")
-    if re.search(r"\b(?:cdn|streaming)\b", norm_str) and "vps" not in norm_str and "cloud server" not in norm_str:
+    if re.search(r"\b(?:cdn|streaming)\b", norm_str) and (
+        ("vps" not in norm_str and "cloud server" not in norm_str)
+        or re.search(r"\b(?:goi\s+cdn|dich\s+vu\s+cdn|va\s+cdn|cdn\s+va|cdn\s*&\s*streaming)\b", norm_str)
+    ):
         cats.append("CDN")
     if re.search(r"\b(?:vps\s*global|cloud\s*vps\s*global|(?:cloud\s*vps|vps|may\s+chu\s+ao)\s+(?:o\s+|tai\s+|ben\s+|dat\s+tai\s+|khu\s+vuc\s+)?(?:singapore|sing|quoc\s*te))\b", norm_str):
         cats.append("CLOUD_VPS")
@@ -378,12 +381,17 @@ def try_query_service_plans_sql(question: str, effective_query: str | None = Non
         }
 
     # A2. Các dịch vụ mở rộng (Cloud GPU, GPU Server, VPS Global/Singapore, Dedicated, Storage, Backup, CDN):
-    # Hỗ trợ cả truy vấn đa nhóm (VD: "Dedicated Server và GPU Server"); tự động nhường RAG nếu DB không có gói thuộc nhóm đó.
+    # Hỗ trợ cả truy vấn đa nhóm (VD: "Dedicated Server và GPU Server") & lọc theo trần ngân sách nếu có; tự động nhường RAG nếu DB không có gói thuộc nhóm đó.
     ext_cats = _detect_all_extended_categories(norm) or (
         _detect_all_extended_categories(context_norm) if context_norm != norm else []
     )
     if ext_cats and _is_rag_only_service_query(norm):
+        ext_budget = parse_vietnamese_budget(question)
+        has_ext_budget_filter = ext_budget is not None and bool(
+            re.search(r"\b(duoi|toi\s+da|ngan\s+sach|tam|khoang|<=)\b", norm)
+        )
         ext_rows: list[dict] = []
+        ext_all_in_cat: list[dict] = []
         per_cat_limit = 6 if len(ext_cats) == 1 else 3
         for ec in ext_cats:
             ec_rows = [
@@ -396,7 +404,37 @@ def try_query_service_plans_sql(question: str, effective_query: str | None = Non
                     or "singapore" in strip_vietnamese_tones(p.get("service_details") or "")
                 )
             ]
+            ext_all_in_cat.extend(ec_rows)
+            if has_ext_budget_filter:
+                ec_rows = [
+                    p for p in ec_rows
+                    if p.get("price_vnd") is not None and int(p["price_vnd"]) <= int(ext_budget)
+                ]
             ext_rows.extend(ec_rows[:per_cat_limit])
+        if has_ext_budget_filter and ext_all_in_cat and not ext_rows:
+            cat_title = " & ".join(ec.replace("_", " ") for ec in ext_cats)
+            priced = [p for p in ext_all_in_cat if p.get("price_vnd") is not None]
+            cheapest = min(priced, key=lambda p: int(p["price_vnd"])) if priced else None
+            extra = (
+                f" Gói có giá niêm yết thấp nhất hiện là {cheapest['plan_name']} ({format_vnd(cheapest['price_vnd'])} ₫/tháng)."
+                if cheapest
+                else " Các gói thuộc nhóm này hiện áp dụng hình thức liên hệ báo giá theo cấu hình thực tế."
+            )
+            return {
+                "matched": True,
+                "intentType": "SQL_PRICING",
+                "planCount": 0,
+                "plans": [],
+                "cheapestPlan": dict(cheapest) if cheapest else None,
+                "answer": f"Hiện tại chưa có gói {cat_title} nào niêm yết dưới mức ngân sách {format_vnd(ext_budget)} ₫/tháng.{extra}",
+                "sources": [
+                    {
+                        "file_name": "service_plans (SQL) · bang_gia_cloud_vps.pdf",
+                        "source_page": ext_all_in_cat[0]["source_page"],
+                        "similarity": 0.94,
+                    }
+                ],
+            }
         if ext_rows and re.search(r"\b(gia|bang\s*gia|bao\s*nhieu|goi|cau\s*hinh|thong\s*so|duoi|so\s*sanh|xem)\b", norm):
             cat_title = " & ".join(ec.replace("_", " ") for ec in ext_cats)
             pages = sorted({p["source_page"] for p in ext_rows})

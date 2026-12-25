@@ -132,7 +132,41 @@ def _fuse_hybrid_rrf(
         fused.append(item)
 
     fused.sort(key=lambda x: (x["rrf_score"], x.get("similarity", 0.0)), reverse=True)
-    return fused[: max(effective_top_k, 1)]
+    limit = max(effective_top_k, 1)
+    selected = list(fused[:limit])
+
+    # Multi-aspect policy coverage: if query asks for distinct policy terms (e.g. "uptime" AND "backup"),
+    # ensure no uncovered _POLICY_CORE_TOKENS term gets crowded out by overlapping chunks from one document.
+    requested_policy = [t for t in dict.fromkeys(query_tokens) if t in _POLICY_CORE_TOKENS]
+    if len(requested_policy) >= 2 and len(fused) > limit:
+        def _chunk_has_tok(item: dict, tok: str) -> bool:
+            txt = strip_vietnamese_tones(item.get("text", "") + " " + item.get("file_name", "")).lower()
+            return bool(re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", txt))
+
+        for ptok in requested_policy:
+            if any(_chunk_has_tok(it, ptok) for it in selected):
+                continue
+            cand = next(
+                (
+                    it for it in fused[limit:]
+                    if _chunk_has_tok(it, ptok)
+                    and (it.get("similarity", 0.0) >= 0.30 or int(it.get("_lex_hits") or 0) >= 1)
+                ),
+                None,
+            )
+            if cand is not None:
+                # Prefer replacing the lowest-ranked duplicate-file chunk so both docs stay represented
+                fname_counts: dict[str, int] = {}
+                for it in selected:
+                    fn = str(it.get("file_name") or "")
+                    fname_counts[fn] = fname_counts.get(fn, 0) + 1
+                replace_idx = len(selected) - 1
+                for idx in range(len(selected) - 1, 0, -1):
+                    if fname_counts.get(str(selected[idx].get("file_name") or ""), 0) > 1:
+                        replace_idx = idx
+                        break
+                selected[replace_idx] = cand
+    return selected
 
 
 def _normalize_cache_key(text: str) -> str:
@@ -152,13 +186,15 @@ def retrieve(question: str, include_draft: bool = False, top_k: int | None = Non
         raise ValueError("Câu hỏi không được để trống.")
 
     effective_top_k = top_k if top_k and top_k > 0 else TOP_K
-    # BST-04: Multi-aspect policy queries (e.g. "SLA uptime và sao lưu backup") need 4 chunks so both topics fit
+    # BST-04: Multi-aspect policy queries (e.g. "SLA uptime và sao lưu backup") need 4 chunks & wider candidate pool so both topics fit
     _norm_q_for_k = strip_vietnamese_tones(question).lower()
-    if top_k is None and (
-        (("uptime" in _norm_q_for_k or "sla" in _norm_q_for_k) and ("backup" in _norm_q_for_k or "sao luu" in _norm_q_for_k))
-    ):
+    _is_multi_policy = (
+        ("uptime" in _norm_q_for_k or "sla" in _norm_q_for_k)
+        and ("backup" in _norm_q_for_k or "sao luu" in _norm_q_for_k)
+    )
+    if top_k is None and _is_multi_policy:
         effective_top_k = max(effective_top_k, 4)
-    candidate_k = max(effective_top_k * 3, 10)
+    candidate_k = max(effective_top_k * 3, 20 if _is_multi_policy else 10)
     rag_cache_key = (
         f"rag:{_normalize_cache_key(question)}|{int(include_draft)}|{effective_top_k}"
         f"|{id(get_connection)}|{id(create_embedding)}"
