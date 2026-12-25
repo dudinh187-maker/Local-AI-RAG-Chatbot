@@ -437,6 +437,118 @@ class TestBoostV2Regressions(unittest.TestCase):
                 self.assertEqual(sr_ded_ok.get("planCount"), 1)
                 self.assertEqual(sr_ded_ok["plans"][0]["plan_code"], "DED_1")
 
+    def test_bst10_zero_plan_sql_fastpath_and_ram_8gb_upgrade(self):
+        from backend.core.context_manager import CustomerContext
+        from backend.services.chat_service import process_chat_message
+        from backend.services.sql_service import try_query_service_plans_sql
+
+        catalog = [
+            {
+                "plan_code": "VPS_D",
+                "service_category": "CLOUD_VPS",
+                "plan_name": "SSD Cloud VPS D",
+                "price_vnd": 549_000,
+                "vcpu": 4,
+                "ram_base_gb": 3.0,
+                "ram_bonus_gb": 1.0,
+                "storage_gb": 60,
+                "source_page": 1,
+            },
+            {
+                "plan_code": "VPS_F",
+                "service_category": "CLOUD_VPS",
+                "plan_name": "SSD Cloud VPS F",
+                "price_vnd": 999_000,
+                "vcpu": 6,
+                "ram_base_gb": 5.0,
+                "ram_bonus_gb": 1.0,
+                "storage_gb": 100,
+                "source_page": 1,
+            },
+            {
+                "plan_code": "VPS_SG_E",
+                "service_category": "CLOUD_VPS",
+                "plan_name": "VPS Global E",
+                "price_vnd": 1_450_000,
+                "vcpu": 4,
+                "ram_base_gb": 8.0,
+                "ram_bonus_gb": 0.0,
+                "storage_gb": 160,
+                "source_page": 1,
+            },
+            {
+                "plan_code": "CS_B",
+                "service_category": "CLOUD_SERVER",
+                "plan_name": "SSD Cloud Server B",
+                "price_vnd": 1_390_000,
+                "vcpu": 8,
+                "ram_base_gb": 8.0,
+                "ram_bonus_gb": 2.0,
+                "storage_gb": 150,
+                "source_page": 1,
+            },
+            {
+                "plan_code": "DED_1",
+                "service_category": "DEDICATED_SERVER",
+                "plan_name": "Dedicated Server 1",
+                "price_vnd": 12_000_000,
+                "vcpu": 16,
+                "ram_base_gb": 32.0,
+                "ram_bonus_gb": 0.0,
+                "storage_gb": 960,
+                "source_page": 2,
+            },
+        ]
+
+        # 1. K1-T6 RAM 8GB upgrade within Cloud VPS suggests domestic Cloud Server + VPS Global E with clear limit notice
+        with patched_postgres(), patch("backend.services.sql_service.get_all_service_plans", return_value=catalog):
+            res_ram = try_query_service_plans_sql(
+                "Nếu tôi cần tăng RAM lên 8GB thì nên chọn gói nào?",
+                effective_query="Nếu tôi cần tăng RAM lên 8GB thì nên chọn gói nào? (Dịch vụ: Cloud VPS; Ngân sách: 600k)",
+            )
+            self.assertTrue(res_ram.get("matched"))
+            self.assertTrue(res_ram.get("ramUpgradeNotice"))
+            ans_ram = res_ram.get("answer") or ""
+            self.assertIn("tối đa 5GB RAM", ans_ram)
+            self.assertIn("SSD Cloud Server B", ans_ram)
+            self.assertIn("VPS Global E", ans_ram)
+
+            # 2. K13-T3 planCount=0 SQL fast-path returns deterministic SQL message without calling LLM
+            ctx_ded = CustomerContext(session_id="s-bst10-ded", session_token="tok-bst10-ded")
+            with (
+                patch("backend.services.chat_service.ensure_schema_extensions"),
+                patch("backend.services.chat_service.load_context", return_value=ctx_ded),
+                patch("backend.services.chat_service.update_context_from_turn", side_effect=lambda c, *a, **k: c),
+                patch("backend.services.chat_service.maybe_summarize_history", side_effect=lambda c, **k: c),
+                patch("backend.services.chat_service.record_chat_exchange", return_value="s-bst10-ded"),
+                patch("backend.services.chat_service.update_assistant_turn_context"),
+                patch("backend.services.chat_service.dispatch_post_response_summary", create=True),
+                patch("backend.services.chat_service._emit_ai_log", create=True),
+                patch("backend.services.chat_service.record_ai_log"),
+                patch("backend.services.chat_service.get_cached_ollama_tags", return_value=["qwen2.5:3b", "bge-m3"]),
+            ):
+                out_ded = process_chat_message("tok-bst10-ded", "Gói Dedicated Server dưới 3 triệu có không?")
+                self.assertEqual(out_ded["modelInfo"]["generationMethod"], "deterministic")
+                self.assertIn("Dedicated Server 1", out_ded["reply"])
+                self.assertIn("12.000.000", out_ded["reply"])
+                self.assertNotIn("chưa tìm thấy đủ thông tin", out_ded["reply"].lower())
+
+                # 3. K1-T6 end-to-end inside Cloud VPS 600k session returns deterministic RAM 8GB upgrade advice
+                ctx_k1 = CustomerContext(
+                    session_id="s-bst10-k1",
+                    session_token="tok-bst10-k1",
+                    active_service="Cloud VPS",
+                    budget_text="600k",
+                    budget_vnd=600_000,
+                    preferred_location="Hà Nội",
+                )
+                with patch("backend.services.chat_service.load_context", return_value=ctx_k1):
+                    out_ram = process_chat_message("tok-bst10-k1", "Nếu tôi cần tăng RAM lên 8GB thì nên chọn gói nào?")
+                    self.assertEqual(out_ram["modelInfo"]["generationMethod"], "deterministic")
+                    self.assertIn("tối đa 5GB RAM", out_ram["reply"])
+                    self.assertIn("SSD Cloud Server B", out_ram["reply"])
+                    self.assertIn("VPS Global E", out_ram["reply"])
+
 
 if __name__ == "__main__":
     unittest.main()

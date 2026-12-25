@@ -392,7 +392,7 @@ flowchart TD
 ## 8. Đánh giá Chuyên sâu V2 (`/boost`) trên Web UI thật (`K1`–`K14`) & Danh sách Ticket (`BST-01` → `BST-09`)
 
 - **Thời điểm thực hiện:** `25/12/2026`
-- **Trạng thái:** **`DONE` 9/9 ticket (`BST-01` → `BST-09`)**
+- **Trạng thái:** **`DONE` 10/10 ticket (`BST-01` → `BST-10`)**
 - **Phạm vi kiểm thử mở rộng:** Chạy trực tiếp trên trình duyệt Chromium headless qua CDP vào `http://127.0.0.1:3001/?chat=open` (toàn bộ `K1`–`K7`, `K9`, `CACHE`), live `/admin` (`K8`), live PostgreSQL `5433` + Ollama `11434` (`RUN_LIVE_DB_TESTS=1`), cùng 4 kịch bản mới từ 2 tài liệu tham chiếu người dùng đính kèm:
   - **`K11` (Kiến thức VPS 8 trang):** VPS vs Shared Hosting, Managed vs Unmanaged, KVM vs OpenVZ, HDD/SSD/NVMe, nối đa lượt sang bảng giá Cloud VPS dưới 350k, kiểm soát **0% rò rỉ thương hiệu `Vietnix`**.
   - **`K12` (Kiến thức Email doanh nghiệp 8 trang):** Email doanh nghiệp vs email cá nhân (Gmail), 5 nền tảng phổ biến (Google Workspace, Microsoft Exchange, MDaemon, Zimbra, 168winwin), nối đa lượt sang bảng giá Email Server, **0% `Vietnix`**.
@@ -410,7 +410,7 @@ flowchart TD
 4. **Chuyển xác nhận phiếu thuần túy (`CREATE_SUPPORT_TICKET` / `ESCALATE_TO_HUMAN` không kèm câu hỏi SQL/RAG) sang Deterministic Fast-Path (`< 100ms`):**
    - *Lý do:* Giảm độ trễ chuyển nhân viên từ `18–33s` xuống `77ms`, loại bỏ hoàn toàn lỗi `qwen2.5:3b` in chuỗi kỹ thuật (`Cần bổ sung liên hệ: False`), xin lại SĐT đã có, hoặc chèn nội dung bán hàng KVM/NVMe giữa sự cố 502.
 
-### 8.2. Bảng tổng hợp 9 Ticket `/boost` (`BST-01` → `BST-09`)
+### 8.2. Bảng tổng hợp 10 Ticket `/boost` (`BST-01` → `BST-10`)
 
 | Thứ tự | Mã ticket | Mức độ | Vấn đề thực tế & Giải pháp đã triển khai | Kiểm chứng | Trạng thái |
 | :---: | :--- | :---: | :--- | :--- | :---: |
@@ -423,3 +423,4 @@ flowchart TD
 | 7 | `BST-07` | P1 | Tối ưu `O(1)` substring pre-check cho 1.000 gói (`sql_service.py`, `memory_facts.py`, `response_validator.py`): SQL P95 giảm `297.8ms` → **`10.07ms`** (**29.6×**), Verifier `118.3ms` → **`4.81ms`** (**24.6×**); bổ sung nhóm thứ 10 `CDN` và làm rõ mã gói ngoài hệ thống (`K13-T1`: `GCN-BG-0001`, `93ms`) | Unit + `K14` 1.000-plan benchmark + Live Web `K13-T1` (`93ms`) PASS | `DONE` |
 | 8 | `BST-08` | P1 | Chuẩn hóa `TIEN_DO_CONG_VIEC.md` & `project-todo-reminder.md`, chạy nghiệm thu 100% **150/150 tests (`RUN_LIVE_DB_TESTS=1`)**, CI `K1`–`K10` (Offline 10/10 + Live 4/4), Live Web UI `K1`–`K14` và đồng bộ Git nhánh `vanh` | 150/150 tests PASS, Live Web + Git `vanh` sạch | `DONE` |
 | 9 | `BST-09` | P0 | **Review & Hardening hậu kiểm `/boost`**: (1) Vá lỗ hổng PII `BST-01` (`user@<real-domain>` / `email@<real-domain>` bị lọt `cross_customer_access`); (2) Sửa `BST-03` dùng `ctx.budget_vnd`, lọc `rejected_plans` trước khi sửa mâu thuẫn ngân sách, vá lỗi CJK splitter làm vỡ dấu chấm giá VN (`86.000` → `86. 000`) & mất xuống dòng, lọc lời xin lỗi mâu thuẫn mở đầu (`K5-T1`/`K9-A1`/`K9-B1`); (3) Sửa `K5-T4` khách mới tự giới thiệu (`SĐT của tôi`) bị chặn nhầm + chặn nhanh `K5-T3` (`người dùng trước`); (4) Sửa `K1-T7` SLA uptime+backup (`rag_sources[:4]` + coverage diversity trong `retriever.py`, PASS `5.07s`) & `K1-T4/T7` không ghi đè `use_case` WordPress trong `entity_extractor.py`; (5) Sửa `K2-T4` bắt bịa `+0.5GB RAM` trên dải `VPS Global A - B` & tự phục hồi ưu đãi chuẩn từ SQL+`promotion.md`; (6) Sửa `BST-02` câu hỏi so sánh có chữ `thuê`/`nên dùng X hay Y`; (7) Sửa `BST-07` lọc ngân sách cho nhóm mở rộng (`A2`) & tổ hợp `VPS + CDN`; (8) Sửa đồng bộ nhãn nút tóm tắt trên `public/js/admin.js` & kiểm thử trực tiếp `/admin` UI trên Chromium thật (`cold 7.17s` / `cache 109ms` / `force=true 2.35s`) + Golden Eval 55 cases (`Routing 100%`, `Recall@3 100%`, `Faithfulness 98.2%`, `No-Bleed 100%`) | **151/151 tests (`RUN_LIVE_DB_TESTS=1`)**, Live Chromium Chat + `/admin` UI PASS, CI `K1`–`K10` Offline `10/10` & Live `4/4`, Golden Eval 55 cases PASS | `DONE` |
+| 10 | `BST-10` | P1 | **Chốt dứt điểm `K13-T3` (`planCount=0` SQL fast-path) & `K1-T6` (nâng cấp RAM 8GB vượt trần `SSD Cloud VPS` nội địa)**: (1) `sql_service.py` bổ sung gợi ý `CLOUD_SERVER` nội địa đạt ≥ 8GB RAM kèm `VPS Global` và cờ `ramUpgradeNotice=True` giải thích rõ trần `5GB RAM (+1GB)` của `SSD Cloud VPS` nội địa; (2) `chat_service.py` & `response_generator.py` bổ sung `sql_direct_answer` trả thẳng thông điệp SQL deterministic (`< 100ms`, 0 gọi LLM, 0 fallback) khi `planCount=0` (`K13-T3`) hoặc `ramUpgradeNotice=True` (`K1-T6`) | Unit + Live DB + Live Web `/api/chat/stream` `K13-T3` & `K1-T6` + CI `K1`–`K10` PASS | `DONE` |

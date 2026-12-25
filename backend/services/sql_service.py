@@ -569,6 +569,39 @@ def try_query_service_plans_sql(question: str, effective_query: str | None = Non
             and (ram_gb is None or _ram_total(p) >= ram_gb)
         ]
         note_prefix = ""
+        ram_upgrade_notice = False
+        if effective_category == "CLOUD_VPS" and ram_gb is not None and cores is None:
+            def _is_global_vps(plan: dict) -> bool:
+                code = str(plan.get("plan_code") or "").upper()
+                name = strip_vietnamese_tones(str(plan.get("plan_name") or "")).lower()
+                return "VPS_SG_" in code or "global" in name
+
+            domestic_vps_matches = [p for p in filtered if not _is_global_vps(p)]
+            if not domestic_vps_matches:
+                # SSD Cloud VPS nội địa tối đa 5GB RAM (+1GB khi đăng ký 12 tháng = 6GB).
+                # Bổ sung gợi ý Cloud Server nội địa đạt >= ram_gb kèm VPS Global để không bị kẹt ở lựa chọn Singapore vượt ngân sách.
+                cloud_server_matches = [
+                    p
+                    for p in all_plans
+                    if p.get("service_category") == "CLOUD_SERVER"
+                    and (cores is None or p.get("vcpu") == cores)
+                    and _ram_total(p) >= ram_gb
+                ]
+                cloud_server_matches.sort(key=lambda p: (int(p.get("price_vnd") or 10**12), str(p.get("plan_code") or "")))
+                combined: list[dict] = list(cloud_server_matches[:3])
+                seen_codes = {str(p.get("plan_code") or "") for p in combined}
+                for p in filtered:
+                    code = str(p.get("plan_code") or "")
+                    if code not in seen_codes:
+                        combined.append(p)
+                        seen_codes.add(code)
+                if combined:
+                    filtered = combined
+                    ram_upgrade_notice = True
+                    note_prefix = (
+                        f"Dòng SSD Cloud VPS nội địa (Hà Nội/TP.HCM) hiện tối đa 5GB RAM (+1GB khi đăng ký 12 tháng). "
+                        f"Để nâng cấp lên tối thiểu {ram_gb:g}GB RAM, bạn có thể tham khảo các gói sau:\n"
+                    )
         if not filtered and effective_category and ram_gb is not None:
             # Never dump a 1GB VPS when the user explicitly asked for 8GB RAM!
             cross_cat = [
@@ -578,6 +611,7 @@ def try_query_service_plans_sql(question: str, effective_query: str | None = Non
             ]
             if cross_cat:
                 filtered = cross_cat
+                ram_upgrade_notice = True
                 note_prefix = (
                     f"Nhóm {effective_category.replace('_', ' ')} hiện chưa có gói đạt tối thiểu "
                     f"{ram_gb:g}GB RAM. Bạn có thể tham khảo các gói máy chủ khác đáp ứng mức RAM này:\n"
@@ -597,6 +631,7 @@ def try_query_service_plans_sql(question: str, effective_query: str | None = Non
                 "intentType": "SQL_PRICING",
                 "planCount": len(filtered),
                 "plans": [dict(p) for p in filtered],
+                "ramUpgradeNotice": ram_upgrade_notice,
                 "answer": (note_prefix or "Các gói máy chủ khớp cấu hình trong CSDL:\n")
                 + "\n".join(format_plan_line(p) for p in filtered[:6]),
                 "sources": [

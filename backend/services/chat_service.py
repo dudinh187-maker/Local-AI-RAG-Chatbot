@@ -907,27 +907,43 @@ def process_chat_message(
     sql_plans: list[dict] = []
     sql_sources: list[dict] = []
     sql_matched = False
+    sql_direct_answer = ""
     rag_sources: list[dict] = []
 
-    def _run_sql_step() -> tuple[bool, list[dict], list[dict], int]:
+    def _run_sql_step() -> tuple[bool, list[dict], list[dict], str, int]:
         t0 = time.perf_counter()
         matched_local = False
         plans_local: list[dict] = []
         sources_local: list[dict] = []
+        direct_answer_local = ""
         try:
-            sql_res = try_query_service_plans_sql(clean_msg, effective_query=effective_query)
+            sql_eff_q = effective_query
+            _q_norm_sql = strip_vietnamese_tones(clean_msg).lower()
+            _is_ram_only_query = bool(re.search(r"\bram\b", _q_norm_sql)) and not bool(
+                re.search(r"\b(vcpu|cpu|core|nhan)\b", _q_norm_sql)
+            )
+            if (
+                _is_ram_only_query
+                and ctx.active_service
+                and ctx.active_service != "chưa xác định"
+                and strip_vietnamese_tones(ctx.active_service).lower() not in strip_vietnamese_tones(sql_eff_q or "").lower()
+            ):
+                sql_eff_q = f"{sql_eff_q} (Dịch vụ: {ctx.active_service})"
+            sql_res = try_query_service_plans_sql(clean_msg, effective_query=sql_eff_q)
             if sql_res.get("matched"):
                 matched_local = True
                 plans_local = list(sql_res.get("plans") or [])
                 if not plans_local and sql_res.get("cheapestPlan"):
                     plans_local = [sql_res["cheapestPlan"]]
                 sources_local = list(sql_res.get("sources") or [])
+                if sql_res.get("planCount") == 0 or sql_res.get("ramUpgradeNotice"):
+                    direct_answer_local = str(sql_res.get("answer") or "").strip()
             else:
                 plans_local, sources_local = _fallback_sql_plans_for_decision(decision, ctx)
                 matched_local = bool(plans_local)
         except Exception as exc:
             logger.warning("SQL service_plans query failed (%s)", type(exc).__name__)
-        return matched_local, plans_local, sources_local, int(round((time.perf_counter() - t0) * 1000))
+        return matched_local, plans_local, sources_local, direct_answer_local, int(round((time.perf_counter() - t0) * 1000))
 
     def _run_rag_step() -> tuple[list[dict], int, int]:
         t0 = time.perf_counter()
@@ -955,19 +971,22 @@ def process_chat_message(
         with ThreadPoolExecutor(max_workers=2) as pool:
             sql_future = pool.submit(_run_sql_step)
             rag_future = pool.submit(_run_rag_step)
-            sql_matched, sql_plans, sql_sources, phase_timings["sql_ms"] = sql_future.result()
+            sql_matched, sql_plans, sql_sources, sql_direct_answer, phase_timings["sql_ms"] = sql_future.result()
             rag_sources, phase_timings["embed_ms"], phase_timings["retrieval_ms"] = rag_future.result()
         should_run_rag = True
     else:
         if decision.needs_sql:
-            sql_matched, sql_plans, sql_sources, phase_timings["sql_ms"] = _run_sql_step()
+            sql_matched, sql_plans, sql_sources, sql_direct_answer, phase_timings["sql_ms"] = _run_sql_step()
 
         skip_rag_for_catalog = (
             decision.action == DialogueAction.RETRIEVE_RAG
             and decision.needs_sql
             and len({p.get("service_category") for p in sql_plans if p.get("service_category")}) >= 2
         )
-        should_run_rag = (decision.needs_rag or (decision.needs_sql and not sql_plans)) and not skip_rag_for_catalog
+        should_run_rag = (
+            (decision.needs_rag or (decision.needs_sql and not sql_plans and not sql_direct_answer))
+            and not skip_rag_for_catalog
+        )
         if should_run_rag:
             rag_sources, phase_timings["embed_ms"], phase_timings["retrieval_ms"] = _run_rag_step()
 
@@ -1079,6 +1098,7 @@ def process_chat_message(
         ollama_reachable=(probed_models is not None),
         effective_query=effective_query,
         on_token=_safe_on_token if (on_token is not None and not is_high_risk_turn) else None,
+        sql_direct_answer=sql_direct_answer or None,
     )
 
     phase_timings["llm_ttfb_ms"] = int(getattr(gen_out, "ttfb_ms", 0) or 0)

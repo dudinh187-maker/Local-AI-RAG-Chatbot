@@ -1140,6 +1140,7 @@ class ResponseGenerator:
         ollama_reachable: bool | None = None,
         effective_query: str | None = None,
         on_token: Callable[[str], None] | None = None,
+        sql_direct_answer: str | None = None,
     ) -> GenerationOutput:
         return generate_contextual_response(
             message=message,
@@ -1155,6 +1156,7 @@ class ResponseGenerator:
             ollama_reachable=ollama_reachable,
             effective_query=effective_query,
             on_token=on_token,
+            sql_direct_answer=sql_direct_answer,
         )
 
 
@@ -1172,6 +1174,7 @@ def generate_contextual_response(
     ollama_reachable: bool | None = None,
     effective_query: str | None = None,
     on_token: Callable[[str], None] | None = None,
+    sql_direct_answer: str | None = None,
 ) -> GenerationOutput:
     _, _, _, allow_fallback = _get_env_model_config()
 
@@ -1231,7 +1234,7 @@ def generate_contextual_response(
         and not _allow_general_it_without_retrieval(message, action, resolution.ollama_reachable)
     ):
         return GenerationOutput(
-            answer=NOT_FOUND_MESSAGE,
+            answer=(sql_direct_answer.strip() if sql_direct_answer and sql_direct_answer.strip() else NOT_FOUND_MESSAGE),
             used_model=effective_used_model,
             requested_model=resolution.requested_model,
             model_mode=resolution.model_mode,
@@ -1246,7 +1249,32 @@ def generate_contextual_response(
         IntentType.SPEC_INQUIRY,
         IntentType.SERVICE_DISCOVERY,
     }
+    sql_direct_intents = sql_only_intents | {
+        IntentType.UPGRADE_DOWNGRADE,
+        IntentType.CONSULTATION,
+    }
     has_non_sql_intent = any(i not in sql_only_intents for i in (getattr(intent, "intents", None) or []))
+    has_non_direct_intent = any(i not in sql_direct_intents for i in (getattr(intent, "intents", None) or []))
+    if (
+        fast_sql_enabled
+        and sql_direct_answer
+        and sql_direct_answer.strip()
+        and getattr(requests.post, "__module__", "") == "requests.api"
+        and requested_model is None
+        and model_mode is None
+        and action in ("query_database", "consult_service")
+        and not has_non_direct_intent
+        and not getattr(decision, "requires_ticket_write", False)
+    ):
+        return GenerationOutput(
+            answer=sql_direct_answer.strip(),
+            used_model=effective_used_model,
+            requested_model=resolution.requested_model,
+            model_mode=resolution.model_mode,
+            fallback_used=resolution.fallback_used,
+            model_warning=resolution.warning,
+            generation_method="deterministic",
+        )
     if (
         fast_sql_enabled
         and getattr(requests.post, "__module__", "") == "requests.api"
