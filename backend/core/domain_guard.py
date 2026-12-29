@@ -56,10 +56,22 @@ _HARD_OFFTOPIC_RE = re.compile(
 )
 
 _GREETING_OR_ACK_RE = re.compile(
-    r"^(?:xin\s+chao|chao(?:\s+(?:ban|shop|ad|bot|em|anh|chi))?|hello|hi|hey|alo|"
-    r"cam\s+on(?:\s+(?:ban|shop|ad|nhieu))?|thanks(?:\s+you)?|thank\s+you|"
-    r"ok|oke|okay|vang|da|da\s+vang|co|co\s+a|co\s+nhe|duoc|dong\s+y|tu\s+van\s+di|cho\s+xem|"
-    r"toi\s+hieu\s+roi|ro\s+roi|hieu\s+roi)(?:\s+(?:a|nhe|ban|shop|ad|di))?$"
+    r"^(?:"
+    r"(?:xin\s+chao|chao(?:\s+buoi\s+(?:sang|chieu|toi))?|hello|hi|hey|alo)"
+    r"(?:\s+(?:ban|shop|ad|admin|bot|em|anh|chi|moi\s+nguoi))?"
+    r"(?:\s+(?:a|nhe|nha|nhi|ban|shop|ad|oi)){0,3}|"
+    r"(?:(?:(?:ok|oke|okay|vang|da|duoc|roi|uh|um|ukm)\s+){0,2}|"
+    r"(?:(?:toi|minh|em|anh|chi)\s+)?(?:hieu\s+roi|da\s+hieu(?:\s+roi)?|ro\s+roi|duoc\s+roi)\s+)?"
+    r"(?:cam\s+on(?:\s+(?:ban|shop|ad|admin|em|anh|chi))?(?:\s+(?:rat\s+nhieu|nhieu\s+lam|nhieu))?|"
+    r"thanks(?:\s+(?:you|a\s+lot|ban|shop|ad))?|thank\s+you(?:\s+(?:very\s+much|so\s+much))?)"
+    r"(?:\s+(?:rat\s+nhieu|nhieu\s+lam|nhieu|a|nhe|nha|ban|shop|ad|oi)){0,3}|"
+    r"(?:(?:ok|oke|okay|vang|da|duoc|roi|uh|um|ukm)\s+){0,3}"
+    r"(?:(?:toi|minh|em|anh|chi)\s+hieu\s+roi|da\s+hieu(?:\s+roi)?|ro\s+roi|hieu\s+roi|da\s+ro|duoc\s+roi|"
+    r"ok|oke|okay|vang|da|uh|um|ukm)"
+    r"(?:\s+(?:a|nhe|nha|nhi|ban|shop|ad|oi|di)){0,3}|"
+    r"(?:co|co\s+a|co\s+nhe|duoc|dong\s+y|tu\s+van\s+di|cho\s+xem)"
+    r"(?:\s+(?:a|nhe|nha|ban|shop|ad|oi|di|luon)){0,2}"
+    r")$"
 )
 
 _CONTEXT_FOLLOWUP_RE = re.compile(
@@ -126,7 +138,8 @@ def check_domain_lock(
     if has_domain:
         return True, "domain_match"
 
-    if _GREETING_OR_ACK_RE.match(norm):
+    greeting_norm = re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", norm)).strip()
+    if greeting_norm and _GREETING_OR_ACK_RE.match(greeting_norm):
         return True, "greeting_or_ack"
 
     # Allow genuine context-dependent follow-ups when session has active context or pending options

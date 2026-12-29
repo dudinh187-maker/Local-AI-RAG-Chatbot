@@ -814,7 +814,14 @@ def _handle_deterministic_fast_path(
                 "Rất vui được hỗ trợ bạn! Nếu cần tư vấn thêm về Cloud Server, Cloud VPS, "
                 "Email Server hoặc Colocation tại 168winwin, bạn cứ nhắn mình nhé."
             )
-        if re.fullmatch(r"(ok|oke|okay|vang|da|da vang|duoc roi|hieu roi|toi hieu roi|uh|um)[.!?\s]*", norm):
+        norm_clean = re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", norm)).strip()
+        if re.fullmatch(
+            r"(?:(?:ok|oke|okay|vang|da|duoc|roi|uh|um|ukm)\s+){0,3}"
+            r"(?:(?:toi|minh|em|anh|chi)\s+hieu\s+roi|da\s+hieu(?:\s+roi)?|ro\s+roi|hieu\s+roi|da\s+ro|duoc\s+roi|"
+            r"ok|oke|okay|vang|da|uh|um|ukm)"
+            r"(?:\s+(?:a|nhe|nha|nhi|ban|shop|ad|oi|di)){0,3}",
+            norm_clean,
+        ):
             return (
                 "Dạ vâng ạ! Nếu bạn cần kiểm tra thêm cấu hình, báo giá hoặc đăng ký dịch vụ, "
                 "bạn cứ cho mình biết nhé."
