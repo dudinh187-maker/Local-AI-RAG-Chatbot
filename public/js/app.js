@@ -955,6 +955,21 @@
     return chatHistoryRequest;
   }
 
+  function formatSourceLabel(s) {
+    const title = String(s?.displayTitle || '').trim();
+    if (title && !/gcn_|t_i_li_u_|service_plans|\.(md|pdf|txt|docx)\b/i.test(title)) return title;
+    const raw = String(s?.file_name || '').trim();
+    const lower = raw.toLowerCase();
+    if (lower.includes('vps_email')) return 'Tài liệu VPS & Email doanh nghiệp';
+    if (lower.includes('dich_vu_bo_sung')) return 'Tài liệu dịch vụ bổ sung';
+    if (lower.includes('promotion')) return 'Chính sách khuyến mãi';
+    if (lower.includes('sla')) return 'Cam kết chất lượng dịch vụ (SLA)';
+    if (lower.includes('t_i_li_u_') || lower.includes('gcn_')) return 'Tài liệu dịch vụ Cloud 168winwin';
+    if (lower.includes('datacenter')) return 'Hạ tầng trung tâm dữ liệu';
+    if (/bang_gia|service_plans/.test(lower)) return 'Bảng giá dịch vụ 168winwin';
+    return raw || 'Tài liệu 168winwin';
+  }
+
   function appendChatMessage(role, text, meta = null) {
     if (!chatMessages) return null;
     const wrap = document.createElement('div');
@@ -974,7 +989,7 @@
         const tag = document.createElement('span');
         tag.className = 'chat-source-tag';
         const pageLabel = s.source_page == null || String(s.source_page).trim() === '' ? '' : ` (Tr.${s.source_page})`;
-        tag.textContent = `Nguồn: ${s.file_name}${pageLabel}`;
+        tag.textContent = `Nguồn: ${formatSourceLabel(s)}${pageLabel}`;
         srcWrap.appendChild(tag);
       });
       wrap.appendChild(srcWrap);
@@ -1006,7 +1021,7 @@
         const tag = document.createElement('span');
         tag.className = 'chat-source-tag';
         const pageLabel = s.source_page == null || String(s.source_page).trim() === '' ? '' : ` (Tr.${s.source_page})`;
-        tag.textContent = `Nguồn: ${s.file_name}${pageLabel}`;
+        tag.textContent = `Nguồn: ${formatSourceLabel(s)}${pageLabel}`;
         srcWrap.appendChild(tag);
       });
       if (timeEl) wrap.insertBefore(srcWrap, timeEl);
@@ -1057,7 +1072,11 @@
     appendChatMessage('user', message);
 
     const typingNode = appendChatMessage('agent', 'Đang truy xuất CSDL & tài liệu RAG…');
-    if (typingNode) typingNode.classList.add('chat-msg--typing');
+    if (typingNode) {
+      typingNode.classList.add('chat-msg--typing');
+      const tb = typingNode.querySelector('.chat-msg__bubble');
+      if (tb) tb.dataset.phase = 'typing';
+    }
 
     const abortController = new AbortController();
     activeChatAbortController = abortController;
@@ -1121,6 +1140,7 @@
           streamedText += payload.delta;
           if (typingNode) typingNode.classList.remove('chat-msg--typing');
           if (bubble) {
+            bubble.dataset.phase = 'streaming';
             bubble.textContent = streamedText;
             if (chatMessages) chatMessages.scrollTop = chatMessages.scrollHeight;
           }
@@ -1128,6 +1148,7 @@
           streamedText = payload.reply;
           if (typingNode) typingNode.classList.remove('chat-msg--typing');
           if (bubble) {
+            bubble.dataset.phase = 'streaming';
             bubble.innerHTML = '';
             renderChatAnswer(bubble, payload.reply);
             if (chatMessages) chatMessages.scrollTop = chatMessages.scrollHeight;
@@ -1165,6 +1186,7 @@
       } else if (finalPayload && finalPayload.ok && finalPayload.reply) {
         if (typingNode && bubble) {
           typingNode.classList.remove('chat-msg--typing');
+          bubble.dataset.phase = 'done';
           bubble.innerHTML = '';
           renderChatAnswer(bubble, finalPayload.reply);
           updateChatMessageMeta(typingNode, {
@@ -1183,17 +1205,11 @@
             intentType: finalPayload.intentType
           });
         }
-      } else if (streamedText) {
-        if (typingNode && bubble) {
-          typingNode.classList.remove('chat-msg--typing');
-          bubble.innerHTML = '';
-          renderChatAnswer(bubble, streamedText);
-        }
       } else {
         if (typingNode) typingNode.remove();
         appendChatMessage(
           'agent',
-          'Hệ thống đang bận trong giây lát. Bạn vui lòng để lại SĐT để kỹ sư liên hệ ngay nhé!'
+          'Kết nối tạm thời gián đoạn trước khi hoàn tất kiểm duyệt câu trả lời. Bạn vui lòng gửi lại tin nhắn nhé!'
         );
       }
     } catch (err) {

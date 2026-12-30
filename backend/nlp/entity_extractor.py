@@ -134,7 +134,7 @@ def _extract_hardware(norm_text: str) -> HardwareSpec:
     ssd = UNKNOWN_VALUE
 
     cpu_match = re.search(
-        r"\b(\d+\s*(?:vcpu|cpu|core|nhan))\b|(?:cpu|vcpu)\s*(\d+)\b",
+        r"\b(\d+\s*(?:vcpu|cpu|core|nhan(?!\s*(?:vien|su|khau))))\b|(?:cpu|vcpu)\s*(\d+)\b",
         norm_text,
     )
     if cpu_match:

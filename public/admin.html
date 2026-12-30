@@ -429,12 +429,21 @@
             <div class="toolbar__filters">
               <label for="filter-plan-cat" class="sr-only">Nhóm dịch vụ</label>
               <select id="filter-plan-cat">
-                <option value="all">Tất cả nhóm (20 gói)</option>
+                <option value="all">Tất cả nhóm (48 gói)</option>
                 <option value="CLOUD_SERVER">CLOUD_SERVER</option>
                 <option value="CLOUD_VPS">CLOUD_VPS</option>
                 <option value="EMAIL_SERVER">EMAIL_SERVER</option>
                 <option value="COLOCATION">COLOCATION</option>
+                <option value="CLOUD_GPU">CLOUD_GPU</option>
+                <option value="GPU_SERVER">GPU_SERVER</option>
+                <option value="DEDICATED_SERVER">DEDICATED_SERVER</option>
+                <option value="CLOUD_STORAGE">CLOUD_STORAGE</option>
+                <option value="CLOUD_BACKUP">CLOUD_BACKUP</option>
+                <option value="CDN">CDN</option>
               </select>
+              <input type="file" id="import-plans-csv-input" accept=".csv,text/csv" hidden />
+              <button type="button" class="btn btn--gold-sm" id="import-plans-csv-btn">Import CSV bảng giá</button>
+              <button type="button" class="btn btn--secondary" id="restore-clean-48-btn">Khôi phục 48 gói gốc</button>
             </div>
           </div>
 
@@ -480,8 +489,12 @@
               </div>
               <div class="auth-field" id="rag-file-fields">
                 <label for="rag-document-file">Tệp tài liệu</label>
-                <input type="file" id="rag-document-file" accept=".pdf,.docx,.txt,.md" aria-describedby="rag-file-help" />
-                <p class="rag-field-help" id="rag-file-help">PDF có văn bản, DOCX, TXT hoặc Markdown (.md). Tối đa 10 MB.</p>
+                <input type="file" id="rag-document-file" accept=".pdf,.docx,.txt,.md" multiple aria-describedby="rag-file-help" />
+                <p class="rag-field-help" id="rag-file-help">PDF có văn bản, DOCX, TXT hoặc Markdown (.md). Có thể chọn nhiều tệp cùng lúc (tối đa 10 MB/tệp).</p>
+                <label id="rag-overwrite-wrap" style="display:flex;align-items:center;gap:8px;margin-top:8px;cursor:pointer;font-size:0.9rem;">
+                  <input type="checkbox" id="rag-overwrite-dup" />
+                  <span>Ghi đè tài liệu nếu trùng tên tệp (mặc định bỏ qua tệp trùng để tránh nhiễu RAG)</span>
+                </label>
               </div>
               <div id="rag-text-fields" hidden>
                 <div class="auth-field">
@@ -495,6 +508,7 @@
                 </div>
               </div>
               <p class="rag-box-sub" id="rag-replacement-note" role="status" hidden></p>
+              <p class="rag-box-sub" id="rag-batch-progress" role="status" hidden></p>
               <p class="rag-form-error" id="rag-doc-error" role="alert" hidden></p>
               <div class="rag-submit-row">
                 <button type="submit" class="btn btn--gold" id="rag-doc-submit">Nạp tài liệu &amp; Tạo Vector</button>

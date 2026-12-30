@@ -129,12 +129,18 @@
   const searchPlans = document.getElementById('search-plans');
   const filterPlanCat = document.getElementById('filter-plan-cat');
   const plansTbody = document.getElementById('plans-tbody');
+  const importPlansCsvBtn = document.getElementById('import-plans-csv-btn');
+  const importPlansCsvInput = document.getElementById('import-plans-csv-input');
+  const restoreClean48Btn = document.getElementById('restore-clean-48-btn');
 
   const ragDocForm = document.getElementById('rag-doc-form');
   const ragInputMode = document.getElementById('rag-input-mode');
   const ragFileFields = document.getElementById('rag-file-fields');
   const ragTextFields = document.getElementById('rag-text-fields');
   const ragDocumentFile = document.getElementById('rag-document-file');
+  const ragOverwriteWrap = document.getElementById('rag-overwrite-wrap');
+  const ragOverwriteDup = document.getElementById('rag-overwrite-dup');
+  const ragBatchProgress = document.getElementById('rag-batch-progress');
   const ragFileName = document.getElementById('rag-file-name');
   const ragDocStatus = document.getElementById('rag-doc-status');
   const ragDocContent = document.getElementById('rag-doc-content');
@@ -839,7 +845,18 @@
           const chip = document.createElement('span');
           chip.className = 'cskh-source-chip';
           const pg = s.source_page == null || String(s.source_page).trim() === '' ? '' : ` · Tr.${s.source_page}`;
-          chip.textContent = `${s.file_name}${pg}`;
+          const raw = String(s.file_name || '').trim();
+          const low = raw.toLowerCase();
+          const label = (s.displayTitle && !/gcn_|t_i_li_u_|service_plans|\.(md|pdf|txt|docx)\b/i.test(s.displayTitle))
+            ? s.displayTitle
+            : low.includes('vps_email') ? 'Tài liệu VPS & Email doanh nghiệp'
+            : low.includes('dich_vu_bo_sung') ? 'Tài liệu dịch vụ bổ sung'
+            : low.includes('promotion') ? 'Chính sách khuyến mãi'
+            : low.includes('sla') ? 'Cam kết chất lượng dịch vụ (SLA)'
+            : (low.includes('t_i_li_u_') || low.includes('gcn_')) ? 'Tài liệu dịch vụ Cloud 168winwin'
+            : /bang_gia|service_plans/.test(low) ? 'Bảng giá dịch vụ 168winwin'
+            : raw;
+          chip.textContent = `${label}${pg}`;
           srcRow.appendChild(chip);
         });
         item.appendChild(srcRow);
@@ -991,19 +1008,23 @@
     if (!plansTbody) return;
     const q = String(searchPlans?.value || '').trim().toLowerCase();
     const cat = filterPlanCat?.value || 'all';
+    const allOpt = filterPlanCat?.querySelector('option[value="all"]');
+    if (allOpt) allOpt.textContent = `Tất cả nhóm (${state.servicePlans.length} gói)`;
 
     const filtered = state.servicePlans.filter((p) => {
       if (cat !== 'all' && p.service_category !== cat) return false;
       if (!q) return true;
-      const hay = [p.plan_code, p.plan_name, p.service_category, p.cpu_model, p.service_details, p.promotion]
+      const hay = [p.plan_code, p.plan_name, p.service_category, p.cpu_model, p.gpu_model, p.bandwidth, p.service_details, p.promotion]
         .filter(Boolean)
         .join(' ')
         .toLowerCase();
       return hay.includes(q);
     });
 
+    const displayLimit = 200;
+    const visible = filtered.slice(0, displayLimit);
     plansTbody.innerHTML = '';
-    filtered.forEach((p) => {
+    visible.forEach((p) => {
       const tr = document.createElement('tr');
 
       const tdCode = document.createElement('td');
@@ -1035,7 +1056,9 @@
         specParts.push(`${p.ram_base_gb}GB${p.ram_bonus_gb ? ` + ${p.ram_bonus_gb}GB` : ''} RAM`);
       }
       if (p.storage_gb) specParts.push(`${p.storage_gb}GB SSD`);
-      tdSpec.textContent = specParts.length > 0 ? specParts.join(' · ') : '1U Rack · 400W';
+      if (p.gpu_model) specParts.push(`GPU ${p.gpu_model}`);
+      if (p.bandwidth) specParts.push(p.bandwidth);
+      tdSpec.textContent = specParts.length > 0 ? specParts.join(' · ') : '—';
 
       const tdPromo = document.createElement('td');
       const pText = document.createElement('p');
@@ -1049,6 +1072,17 @@
       tr.append(tdCode, tdCat, tdName, tdPrice, tdSpec, tdPromo, tdPage);
       plansTbody.appendChild(tr);
     });
+
+    if (filtered.length > displayLimit) {
+      const trNote = document.createElement('tr');
+      const tdNote = document.createElement('td');
+      tdNote.colSpan = 7;
+      tdNote.style.textAlign = 'center';
+      tdNote.style.fontStyle = 'italic';
+      tdNote.textContent = `Đang hiển thị ${displayLimit} / ${filtered.length} gói khớp — hãy nhập mã gói hoặc chọn nhóm dịch vụ để lọc nhanh.`;
+      trNote.appendChild(tdNote);
+      plansTbody.appendChild(trNote);
+    }
   }
 
   function renderRagManagement() {
@@ -1308,12 +1342,19 @@
     ragDocError.hidden = !message;
   }
 
+  function showRagBatchProgress(message = '') {
+    if (!ragBatchProgress) return;
+    ragBatchProgress.textContent = message;
+    ragBatchProgress.hidden = !message;
+  }
+
   function updateRagInputMode() {
     if (!ragInputMode || !ragFileFields || !ragTextFields) return;
     const fileMode = ragInputMode.value === 'file';
     ragFileFields.hidden = !fileMode;
     ragTextFields.hidden = fileMode;
     showRagDocError();
+    showRagBatchProgress();
   }
 
   function validateRagFile(file) {
@@ -1329,6 +1370,8 @@
     ragReplacementNote.hidden = !replacing;
     ragReplacementNote.textContent = replacing ? 'Đang thay nội dung của ' + ragReplacement.file_name : '';
     ragCancelReplacement.hidden = !replacing;
+    if (ragDocumentFile) ragDocumentFile.multiple = !replacing;
+    if (ragOverwriteWrap) ragOverwriteWrap.hidden = replacing;
     ragDocSubmit.textContent = replacing ? 'Lưu nội dung mới' : 'Nạp tài liệu & Tạo Vector';
   }
 
@@ -1344,17 +1387,136 @@
   ragInputMode?.addEventListener('change', updateRagInputMode);
   if (ragInputMode) updateRagInputMode();
   ragDocumentFile?.addEventListener('change', () => {
-    const file = ragDocumentFile.files[0];
-    showRagDocError(file ? validateRagFile(file) : '');
+    const files = Array.from(ragDocumentFile.files || []);
+    const errors = [];
+    files.forEach((f) => {
+      const err = validateRagFile(f);
+      if (err) errors.push(`${f.name}: ${err}`);
+    });
+    showRagDocError(errors.join(' | '));
+    if (files.length > 1 && errors.length === 0) {
+      showRagBatchProgress(`Đã chọn ${files.length} tệp để nạp tuần tự.`);
+    } else if (errors.length > 0 && files.length > 1) {
+      showRagBatchProgress(`Đã chọn ${files.length} tệp (${errors.length} tệp không hợp lệ sẽ được bỏ qua khi nạp).`);
+    } else {
+      showRagBatchProgress();
+    }
   });
 
   ragDocForm?.addEventListener('submit', async (e) => {
     e.preventDefault();
     if (!ragDocSubmit || ragDocSubmit.disabled) return;
     showRagDocError();
+    showRagBatchProgress();
 
     const fileMode = ragInputMode.value === 'file';
     const status = ragDocStatus.value;
+
+    // Luồng nạp nhiều tệp RAG tuần tự (khi không ở chế độ thay nội dung 1 tài liệu)
+    if (fileMode && !ragReplacement) {
+      const files = Array.from(ragDocumentFile.files || []);
+      if (files.length === 0) {
+        showRagDocError('Hãy chọn ít nhất 1 tệp tài liệu từ máy.');
+        ragDocumentFile.focus();
+        return;
+      }
+
+      const existingByName = new Map();
+      (state.ragDocuments || []).forEach((doc) => {
+        const key = String(doc.file_name || '').trim().toLowerCase();
+        if (key) existingByName.set(key, doc);
+      });
+      const overwriteDup = Boolean(ragOverwriteDup?.checked);
+
+      ragDocSubmit.disabled = true;
+      let createdCount = 0;
+      let updatedCount = 0;
+      let totalChunks = 0;
+      let totalVectors = 0;
+      const skippedList = [];
+      const failedList = [];
+      let authExpired = false;
+
+      try {
+        for (let i = 0; i < files.length; i++) {
+          const file = files[i];
+          ragDocSubmit.textContent = `Đang nạp ${i + 1}/${files.length}…`;
+          showRagBatchProgress(`Đang xử lý (${i + 1}/${files.length}): ${file.name}…`);
+
+          const vErr = validateRagFile(file);
+          if (vErr) {
+            failedList.push(`${file.name} (${vErr})`);
+            continue;
+          }
+
+          const key = String(file.name || '').trim().toLowerCase();
+          const existing = existingByName.get(key);
+          if (existing && !overwriteDup) {
+            skippedList.push(file.name);
+            continue;
+          }
+
+          const body = new FormData();
+          body.append('file', file);
+          body.append('status', status);
+          const isUpdate = Boolean(existing && overwriteDup);
+          const endpoint = '/api/admin/rag-documents' + (isUpdate ? '/' + existing.document_id : '');
+          const method = isUpdate ? 'PUT' : 'POST';
+
+          try {
+            const res = await fetch(endpoint, { method, body });
+            if (res.status === 401) {
+              authExpired = true;
+              showAuthView(false);
+              showToast('Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.');
+              break;
+            }
+            const data = await res.json().catch(() => null);
+            if (!res.ok || !data?.ok) {
+              failedList.push(`${file.name} (${data?.detail || data?.message || 'Lỗi máy chủ'})`);
+              continue;
+            }
+            if (isUpdate) {
+              updatedCount += 1;
+            } else {
+              createdCount += 1;
+            }
+            totalChunks += Number(data.chunksCreated || 0);
+            totalVectors += Number(data.vectorsCreated ?? data.chunksCreated ?? 0);
+            if (data.documentId || existing?.document_id) {
+              existingByName.set(key, {
+                ...(existing || {}),
+                document_id: data.documentId || existing.document_id,
+                file_name: file.name
+              });
+            }
+          } catch {
+            failedList.push(`${file.name} (Lỗi kết nối máy chủ)`);
+          }
+        }
+
+        if (!authExpired) {
+          ragDocForm.reset();
+          ragInputMode.value = 'file';
+          updateRagInputMode();
+          await loadOverview(false);
+          showToast(
+            `Nạp mới ${createdCount} · Ghi đè ${updatedCount} · Bỏ qua trùng ${skippedList.length} · Lỗi ${failedList.length} | ${totalChunks} đoạn / ${totalVectors} vector BGE-M3.`
+          );
+          if (skippedList.length > 0) {
+            showRagBatchProgress(`Đã bỏ qua ${skippedList.length} tệp trùng tên: ${skippedList.join(', ')}`);
+          }
+          if (failedList.length > 0) {
+            showRagDocError(`Lỗi ${failedList.length} tệp: ${failedList.join(' | ')}`);
+          }
+        }
+      } finally {
+        ragDocSubmit.disabled = false;
+        renderRagReplacement();
+      }
+      return;
+    }
+
     let fileName;
     let request;
 
@@ -1491,6 +1653,71 @@
   searchChats?.addEventListener('input', renderChats);
   searchPlans?.addEventListener('input', renderServicePlans);
   filterPlanCat?.addEventListener('change', renderServicePlans);
+
+  importPlansCsvBtn?.addEventListener('click', () => {
+    if (importPlansCsvInput) {
+      importPlansCsvInput.value = '';
+      importPlansCsvInput.click();
+    }
+  });
+
+  importPlansCsvInput?.addEventListener('change', async () => {
+    const file = importPlansCsvInput.files && importPlansCsvInput.files[0];
+    if (!file) return;
+    if (importPlansCsvBtn) importPlansCsvBtn.disabled = true;
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      const res = await fetch('/api/admin/service-plans/import-csv', {
+        method: 'POST',
+        body: fd,
+        credentials: 'include'
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        showAuthView(false);
+        return;
+      }
+      if (!res.ok || !data.ok) {
+        showToast(data.detail || 'Import CSV bảng giá thất bại.');
+        return;
+      }
+      showToast(`Đã import ${data.imported} gói (${data.elapsedMs} ms). Tổng bảng giá: ${data.totalPlans} gói.`);
+      await loadOverview(false);
+    } catch {
+      showToast('Lỗi kết nối khi import CSV bảng giá.');
+    } finally {
+      if (importPlansCsvBtn) importPlansCsvBtn.disabled = false;
+    }
+  });
+
+  restoreClean48Btn?.addEventListener('click', async () => {
+    if (!window.confirm('Khôi phục bảng giá SQL về 48 gói gốc (xóa các gói thử nghiệm 168W-SC-* và 168W-BG-*)?')) {
+      return;
+    }
+    if (restoreClean48Btn) restoreClean48Btn.disabled = true;
+    try {
+      const res = await fetch('/api/admin/service-plans/restore-clean-48', {
+        method: 'POST',
+        credentials: 'include'
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        showAuthView(false);
+        return;
+      }
+      if (!res.ok || !data.ok) {
+        showToast(data.detail || 'Không thể khôi phục 48 gói gốc.');
+        return;
+      }
+      showToast(`Đã xóa ${data.deletedPlans} gói thử nghiệm. Còn lại ${data.totalPlans} gói gốc sạch.`);
+      await loadOverview(false);
+    } catch {
+      showToast('Lỗi kết nối khi khôi phục 48 gói gốc.');
+    } finally {
+      if (restoreClean48Btn) restoreClean48Btn.disabled = false;
+    }
+  });
   searchChunks?.addEventListener('input', renderRagManagement);
   searchSubscribers?.addEventListener('input', renderSubscribers);
 

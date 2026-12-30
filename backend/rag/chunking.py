@@ -20,8 +20,23 @@ def extract_uploaded_pages(filename: str, raw_bytes: bytes) -> list[dict]:
         from docx import Document
 
         doc = Document(io.BytesIO(raw_bytes))
-        paragraphs = [p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()]
-        full_text = "\n\n".join(paragraphs).strip()
+        from docx.table import Table
+
+        blocks = []
+        for block in doc.iter_inner_content():
+            if not isinstance(block, Table):
+                if block.text.strip():
+                    blocks.append(block.text.strip())
+                continue
+            rows = []
+            for row in block.rows:
+                cells = [" ".join(c.text.split()).replace("|", r"\|") for c in row.cells]
+                if any(cells):
+                    rows.append([""] * row.grid_cols_before + cells + [""] * row.grid_cols_after)
+            if rows:
+                rows.insert(1, ["---"] * len(rows[0]))
+                blocks.append("\n".join("| " + " | ".join(row) + " |" for row in rows))
+        full_text = "\n\n".join(blocks)
         return [{"page": 1, "text": full_text}] if full_text else []
 
     if lower.endswith((".txt", ".md")):
