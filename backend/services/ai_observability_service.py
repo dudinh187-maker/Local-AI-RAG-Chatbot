@@ -58,10 +58,12 @@ def record_ai_log(
     masked_q = mask_pii(query)[:500]
     masked_resp = mask_pii(response_preview)[:500]
     masked_err = mask_pii(error_message)[:500] if error_message else None
-    clean_timings: dict[str, float | int] = {}
+    clean_timings: dict[str, float | None] = {}
     if isinstance(phase_timings, dict):
         for k, v in phase_timings.items():
             if v is None:
+                if k == "llm_ttfb_ms":
+                    clean_timings[k] = None
                 continue
             try:
                 clean_timings[str(k)[:40]] = round(max(0.0, float(v)), 2)
@@ -242,6 +244,41 @@ def record_evaluation(
     }
 
 
+def _mask_eval_metrics(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {mask_pii(str(k)): _mask_eval_metrics(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_mask_eval_metrics(item) for item in value]
+    return mask_pii(value) if isinstance(value, str) else value
+
+
+def record_ai_evaluation(
+    model_name: str,
+    eval_tag: str,
+    metrics: dict[str, Any],
+    dataset_name: str = "eval_set.json",
+    notes: str = "",
+) -> int | None:
+    """Lưu chỉ số đánh giá đã che PII, bỏ qua lỗi ghi để không gián đoạn đợt đánh giá."""
+    try:
+        saved = record_evaluation(
+            tag=mask_pii(eval_tag),
+            model_name=mask_pii(model_name),
+            total_cases=metrics.get("total_cases", 0),
+            passed_cases=metrics.get("passed_cases", 0),
+            keyword_accuracy=metrics.get("keyword_accuracy", 0.0),
+            avg_latency_ms=metrics.get("avg_latency_ms", metrics.get("mean_ms", 0.0)),
+            details=[{
+                "dataset_name": mask_pii(dataset_name),
+                "notes": mask_pii(notes),
+                "metrics": _mask_eval_metrics(metrics),
+            }],
+        )
+        return saved["evalId"]
+    except Exception:
+        return None
+
+
 def _parse_iso_dt(val: Any) -> datetime | None:
     if isinstance(val, datetime):
         return val if val.tzinfo else val.replace(tzinfo=timezone.utc)
@@ -404,6 +441,7 @@ def get_ai_metrics(hours: int = 24) -> dict[str, Any]:
         "sql_ms": [],
         "embed_ms": [],
         "retrieval_ms": [],
+        "queue_wait_ms": [],
         "llm_ttfb_ms": [],
         "llm_gen_ms": [],
         "validator_ms": [],

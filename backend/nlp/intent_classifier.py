@@ -69,6 +69,23 @@ class IntentResult(BaseModel):
     method: Literal["rule", "hybrid_llm"] = "rule"
 
 
+# Shared with the domain guard. Both inputs are lowercase and tone-stripped.
+TECHNICAL_TOPIC_PATTERN = (
+    r"bgp4?|multi[\s-]*homing|peering|anycast|packet\s+loss|scrubbing\s+center|"
+    r"waf|owasp|layer\s*7|zero\s+trust|tls\s*1\.3|spf|dkim|dmarc|rfc\s*7208|"
+    r"statefulset|kubernetes|k8s|pod|docker|postgresql|postgres|mysql|"
+    r"cuda|ttft|tokens?\s*/\s*second|prometheus|grafana|metrics|bon\s+tin\s+hieu\s+vang|"
+    r"rpo|rto|immutable\s+backup|worm|object\s+lock|s3|lifecycle"
+)
+_TECHNICAL_TOPIC_RE = re.compile(rf"\b(?:{TECHNICAL_TOPIC_PATTERN})\b")
+_COMMERCIAL_REQUEST_RE = re.compile(
+    r"\b(?:ngan sach|chi phi|cuoc phi|phi thue|bao nhieu tien|bang gia|bao gia|"
+    r"(?<!danh )(?<!chuyen )(?<!tham )gia(?! tri| mao| lap| han)|vnd|trieu|nghin|"
+    r"\d+(?:[.,]\d+)?\s*(?:k|tr|d|ngan)|re nhat|dat hon|"
+    r"chon goi|goi nao|cau hinh goi|thong so goi|vps nao|server nao|tu van|"
+    r"can thue|muon thue|dang ky|mua goi|nang cap|ha cap)\b"
+)
+
 # Weighted regex rules (applied on normalized ASCII text)
 # Each entry: (compiled_regex, weight)
 _INTENT_PATTERNS: dict[IntentType, list[tuple[re.Pattern[str], float]]] = {
@@ -338,8 +355,23 @@ def classify_intent(
             )
 
     raw_scores = _score_intents(norm_text)
+    # Technical questions use the knowledge route even when "cau hinh" or
+    # "trien khai" also matches a plan rule, or "ngan chan" resembles a price.
+    technical_question = (
+        _TECHNICAL_TOPIC_RE.search(norm_text) is not None
+        and not _COMMERCIAL_REQUEST_RE.search(norm_text)
+        and IntentType.OUT_OF_SCOPE not in raw_scores
+    )
+    if technical_question:
+        for intent in (
+            IntentType.PRICING_INQUIRY, IntentType.SPEC_INQUIRY, IntentType.CONSULTATION,
+            IntentType.SERVICE_DISCOVERY, IntentType.SERVICE_REGISTRATION, IntentType.COMPARISON,
+        ):
+            raw_scores.pop(intent, None)
+        knowledge = IntentType.PERFORMANCE_SECURITY_STABILITY
+        raw_scores[knowledge] = max(0.65, raw_scores.get(knowledge, 0.0))
     is_affirmative_offer = bool(_AFFIRMATIVE_FOLLOWUP_RE.match(norm_text)) and _has_assistant_offer_in_history(history)
-    context_dep = _is_context_dependent(norm_text, raw_scores) or is_affirmative_offer
+    context_dep = is_affirmative_offer or (not technical_question and _is_context_dependent(norm_text, raw_scores))
 
     # Check domain scores (excluding OUT_OF_SCOPE)
     domain_scores = {

@@ -45,6 +45,7 @@ from backend.rag.generator import GENERATION_MODEL
 from backend.rag.retriever import retrieve
 from backend.services.ai_observability_service import record_ai_log
 from backend.services.sql_service import (
+    PRICE_LIST_TITLE,
     get_all_service_plans,
     get_plans_by_category_or_names,
     parse_vietnamese_budget,
@@ -226,6 +227,19 @@ def _normalize_source_page(raw_page) -> tuple[str, int | str | None]:
     return page_str.lower(), page_str
 
 
+def display_title(file_name: str) -> str:
+    name = file_name.lower()
+    if name.startswith("service_plans (sql)"):
+        return PRICE_LIST_TITLE
+    if name.endswith(".md") and name.startswith(("gcn_", "t_i_li_u_")):
+        if "vps_email" in name:
+            return "Tài liệu VPS và Email 168winwin"
+        if "cloud" in name:
+            return "Tài liệu Cloud 168winwin"
+        return "Tài liệu dịch vụ 168winwin"
+    return file_name
+
+
 def dedupe_citations(sources: list[dict]) -> list[dict]:
     deduped: list[dict] = []
     index_by_key: dict[tuple[str, str], int] = {}
@@ -239,8 +253,10 @@ def dedupe_citations(sources: list[dict]) -> list[dict]:
         page_key, normalized_page = _normalize_source_page(src.get("source_page"))
         key = (canonical_doc or raw_name.lower(), page_key)
 
+        title = display_title(raw_name)
         entry = {
             "file_name": raw_name,
+            "displayTitle": title,
             "source_page": normalized_page,
             "chunk_id": src.get("chunk_id"),
             "similarity": src.get("similarity"),
@@ -265,6 +281,8 @@ def record_chat_exchange(
     intent_type: str | None,
     cited_sources: list[dict],
     latency_ms: int,
+    *,
+    receipt: dict | None = None,
 ) -> str:
     try:
         with get_connection() as conn:
@@ -276,7 +294,8 @@ def record_chat_exchange(
                     INSERT INTO chat_messages (session_id, role, content, intent_type, cited_sources, latency_ms, created_at)
                     VALUES
                         (%s, 'user', %s, %s, '[]'::jsonb, NULL, %s),
-                        (%s, 'assistant', %s, %s, %s::jsonb, %s, %s);
+                        (%s, 'assistant', %s, %s, %s::jsonb, %s, %s)
+                    RETURNING role, message_id;
                     """,
                     (
                         session_id,
@@ -291,7 +310,10 @@ def record_chat_exchange(
                         ts,
                     ),
                 )
+                assistant_id = next((mid for role, mid in cur.fetchall() if role == "assistant"), None)
             conn.commit()
+            if receipt is not None:
+                receipt["messageId"] = assistant_id
             return session_id
     except Exception as exc:
         logger.debug("record_chat_exchange skipped (%s)", type(exc).__name__)
@@ -383,7 +405,7 @@ def _fallback_sql_plans_for_decision(decision, ctx) -> tuple[list[dict], list[di
     pages = sorted({int(p.get("source_page") or 1) for p in collected})
     sources = [
         {
-            "file_name": "service_plans (SQL) · bang_gia_cloud_vps.pdf",
+            "file_name": PRICE_LIST_TITLE,
             "source_page": pg,
             "similarity": 0.95,
         }
@@ -409,6 +431,13 @@ def process_chat_message(
     - M3 Response Generator: sinh câu trả lời theo persona/trình độ, hỗ trợ chuyển đổi model base/finetuned.
     - M4 Response Validator: kiểm soát chất lượng, an toàn và căn cứ dữ liệu trước khi trả về.
     """
+    if os.getenv("CHAT_ENGINE_VERSION", "v1").lower() == "v2":
+        from backend.domain.models import TurnInput
+        from backend.services.orchestrator import ChatOrchestratorV2
+
+        turn = TurnInput(message, session_token, model, model_mode)
+        return ChatOrchestratorV2().handle_turn(turn, on_token=on_token)
+
     started = time.perf_counter()
     clean_msg = (message or "").strip()
 
@@ -459,15 +488,26 @@ def process_chat_message(
             phase_timings=phase_timings,
         )
 
-    phase_timings: dict[str, int] = {
+    phase_timings: dict[str, int | float | None] = {
         "nlu_ms": 0,
-        "sql_ms": 0,
-        "embed_ms": 0,
+        "sql_ms": 0.0,
+        "embed_ms": 0.0,
         "retrieval_ms": 0,
-        "llm_ttfb_ms": 0,
+        "queue_wait_ms": 0.0,
+        "llm_ttfb_ms": None if on_token is None else 0,
         "llm_gen_ms": 0,
         "validator_ms": 0,
     }
+
+    receipt = {"messageId": None}
+
+    def telemetry(method: str = "deterministic", rate: float = 0.0) -> dict:
+        return {
+            "phaseTimings": dict(phase_timings),
+            "generationMethod": method,
+            "tokensPerSec": rate,
+            **receipt,
+        }
 
     # 0b. Ultra-fast pre-DB hard domain guard for obvious off-topic / token-abuse queries
     pre_allowed, pre_reason = check_domain_lock(clean_msg)
@@ -485,6 +525,7 @@ def process_chat_message(
         return {
             "ok": True,
             "status": "success",
+            **telemetry(),
             "reply": DOMAIN_LOCK_REFUSAL,
             "answer": DOMAIN_LOCK_REFUSAL,
             "intentType": "OUT_OF_SCOPE",
@@ -634,6 +675,7 @@ def process_chat_message(
             ms = elapsed_ms()
             ts = now_iso()
             rec_sid = record_chat_exchange(
+                receipt=receipt,
                 session_token=ctx.session_token,
                 user_message=clean_msg,
                 assistant_reply=DOMAIN_LOCK_REFUSAL,
@@ -654,6 +696,7 @@ def process_chat_message(
             return {
                 "ok": True,
                 "status": "success",
+                **telemetry(),
                 "reply": DOMAIN_LOCK_REFUSAL,
                 "answer": DOMAIN_LOCK_REFUSAL,
                 "intentType": "OUT_OF_SCOPE",
@@ -689,13 +732,14 @@ def process_chat_message(
         sql_c_t0 = time.perf_counter()
         contract_res = try_query_customer_contract_sql(clean_msg)
         if contract_res.get("matched"):
-            phase_timings["sql_ms"] = int(round((time.perf_counter() - sql_c_t0) * 1000))
+            phase_timings["sql_ms"] = round((time.perf_counter() - sql_c_t0) * 1000, 2)
             contract_answer = str(contract_res.get("answer") or "")
             contract_intent = str(contract_res.get("intentType") or "CONTRACT_LOOKUP")
             contract_sources = dedupe_citations(list(contract_res.get("sources") or []))
             ms = elapsed_ms()
             ts = now_iso()
             rec_sid = record_chat_exchange(
+                receipt=receipt,
                 session_token=ctx.session_token,
                 user_message=clean_msg,
                 assistant_reply=contract_answer,
@@ -717,13 +761,13 @@ def process_chat_message(
             return {
                 "ok": True,
                 "status": "success",
+                **telemetry(),
                 "reply": contract_answer,
                 "answer": contract_answer,
                 "intentType": contract_intent,
                 "retrievalMode": "sql-contract",
                 "sources": contract_sources,
                 "latencyMs": ms,
-                "phaseTimings": dict(phase_timings),
                 "timestamp": ts,
                 "action": DialogueAction.QUERY_DATABASE.value,
                 "actionStatus": {"persisted": False, "contractLookup": True},
@@ -775,6 +819,7 @@ def process_chat_message(
                 ms = elapsed_ms()
                 ts = now_iso()
                 rec_sid = record_chat_exchange(
+                    receipt=receipt,
                     session_token=ctx.session_token,
                     user_message=clean_msg,
                     assistant_reply=unmet_reply,
@@ -795,6 +840,7 @@ def process_chat_message(
                 return {
                     "ok": True,
                     "status": "success",
+                    **telemetry(),
                     "reply": unmet_reply,
                     "answer": unmet_reply,
                     "intentType": nlu_intent.primary_intent.value,
@@ -861,6 +907,7 @@ def process_chat_message(
             cached_intent = cached_resp["intentType"]
             cached_sources = list(cached_resp["sources"])
             rec_sid = record_chat_exchange(
+                receipt=receipt,
                 session_token=ctx.session_token,
                 user_message=clean_msg,
                 assistant_reply=cached_answer,
@@ -885,6 +932,7 @@ def process_chat_message(
             return {
                 "ok": True,
                 "status": "success",
+                **telemetry("cache"),
                 "reply": cached_answer,
                 "answer": cached_answer,
                 "intentType": cached_intent,
@@ -910,7 +958,7 @@ def process_chat_message(
     sql_direct_answer = ""
     rag_sources: list[dict] = []
 
-    def _run_sql_step() -> tuple[bool, list[dict], list[dict], str, int]:
+    def _run_sql_step() -> tuple[bool, list[dict], list[dict], str, float]:
         t0 = time.perf_counter()
         matched_local = False
         plans_local: list[dict] = []
@@ -920,7 +968,7 @@ def process_chat_message(
             sql_eff_q = effective_query
             _q_norm_sql = strip_vietnamese_tones(clean_msg).lower()
             _is_ram_only_query = bool(re.search(r"\bram\b", _q_norm_sql)) and not bool(
-                re.search(r"\b(vcpu|cpu|core|nhan)\b", _q_norm_sql)
+                re.search(r"\b(vcpu|cpu|core|nhan(?!\s*(?:vien|su|khau)))\b", _q_norm_sql)
             )
             if (
                 _is_ram_only_query
@@ -943,18 +991,19 @@ def process_chat_message(
                 matched_local = bool(plans_local)
         except Exception as exc:
             logger.warning("SQL service_plans query failed (%s)", type(exc).__name__)
-        return matched_local, plans_local, sources_local, direct_answer_local, int(round((time.perf_counter() - t0) * 1000))
+        sql_ms = round((time.perf_counter() - t0) * 1000, 2)
+        return matched_local, plans_local, sources_local, direct_answer_local, sql_ms
 
-    def _run_rag_step() -> tuple[list[dict], int, int]:
+    def _run_rag_step() -> tuple[list[dict], float, int]:
         t0 = time.perf_counter()
         sources_local: list[dict] = []
-        emb_ms_local = 0
+        emb_ms_local = 0.0
         try:
             rag_res = retrieve(effective_query, include_draft=False)
             if rag_res.get("status") == "success":
                 sources_local = list(rag_res.get("sources") or [])
             if isinstance(rag_res.get("embed_ms"), (int, float)):
-                emb_ms_local = int(round(rag_res["embed_ms"]))
+                emb_ms_local = round(float(rag_res["embed_ms"]), 2)
         except Exception as exc:
             logger.warning("RAG retrieval failed (%s)", type(exc).__name__)
         return sources_local, emb_ms_local, int(round((time.perf_counter() - t0) * 1000))
@@ -1069,6 +1118,10 @@ def process_chat_message(
             DialogueAction.HANDLE_COMPLAINT,
         )
         or (
+            decision.action == DialogueAction.CONSULT_SERVICE
+            and (bool(sql_plans) or nlu_intent.primary_intent == IntentType.PROMOTION)
+        )
+        or (
             decision.action != DialogueAction.CONSULT_SERVICE
             and any(
                 it in (IntentType.PROMOTION, IntentType.CANCELLATION_REFUND)
@@ -1101,7 +1154,9 @@ def process_chat_message(
         sql_direct_answer=sql_direct_answer or None,
     )
 
-    phase_timings["llm_ttfb_ms"] = int(getattr(gen_out, "ttfb_ms", 0) or 0)
+    phase_timings["queue_wait_ms"] = round(float(getattr(gen_out, "queue_wait_ms", 0.0) or 0.0), 2)
+    if on_token is not None:
+        phase_timings["llm_ttfb_ms"] = int(getattr(gen_out, "ttfb_ms", 0) or 0)
     phase_timings["llm_gen_ms"] = int(getattr(gen_out, "gen_ms", 0) or 0)
 
     # 6. M4 Response Validator
@@ -1126,6 +1181,7 @@ def process_chat_message(
     ms = elapsed_ms()
     ts = now_iso()
     rec_sid = record_chat_exchange(
+        receipt=receipt,
         session_token=ctx.session_token,
         user_message=clean_msg,
         assistant_reply=final_answer,
@@ -1183,7 +1239,12 @@ def process_chat_message(
         "fallbackCategory": validation.fallback_category,
     }
 
-    if cacheable and chat_cache_key and (not validation.replaced or is_security_block):
+    if (
+        cacheable
+        and chat_cache_key
+        and gen_out.generation_method not in ("deterministic_fallback", "controlled_error")
+        and (is_security_block or (not validation.replaced and not validation.violations))
+    ):
         CHAT_RESPONSE_CACHE.set(
             chat_cache_key,
             {
@@ -1202,13 +1263,13 @@ def process_chat_message(
     return {
         "ok": True,
         "status": "success",
+        **telemetry(gen_out.generation_method, gen_out.tokens_per_sec),
         "reply": final_answer,
         "answer": final_answer,
         "intentType": intent_type_str,
         "retrievalMode": retrieval_mode,
         "sources": citations,
         "latencyMs": ms,
-        "phaseTimings": dict(phase_timings),
         "timestamp": ts,
         "action": decision.action.value,
         "actionStatus": action_status_payload,
@@ -1219,6 +1280,15 @@ def process_chat_message(
             "intent": nlu_intent.model_dump(),
             "entities": nlu_entities.model_dump(),
         },
+    }
+
+
+def chat_telemetry(result: dict) -> dict:
+    return {
+        "phaseTimings": result.get("phaseTimings") or {},
+        "generationMethod": result.get("generationMethod"),
+        "tokensPerSec": result.get("tokensPerSec", 0.0),
+        "messageId": result.get("messageId"),
     }
 
 
@@ -1241,11 +1311,11 @@ def process_chat_message_stream(
             ev_queue.put({"event": "token", "data": {"delta": delta}})
 
     def _worker() -> None:
-        streamed_flag = {"sent": False}
+        streamed_parts: list[str] = []
 
         def _tracking_emit(delta: str) -> None:
             if delta:
-                streamed_flag["sent"] = True
+                streamed_parts.append(delta)
                 _emit_token(delta)
 
         try:
@@ -1258,7 +1328,9 @@ def process_chat_message_stream(
             )
             final_reply = rag_response.get("reply") or rag_response.get("answer") or ""
             validation_obj = rag_response.get("validation") or {}
-            if streamed_flag["sent"] and isinstance(validation_obj, dict) and validation_obj.get("replaced"):
+            replaced_by_val = isinstance(validation_obj, dict) and bool(validation_obj.get("replaced"))
+            streamed_text = "".join(streamed_parts).strip()
+            if streamed_parts and (replaced_by_val or streamed_text != final_reply.strip()):
                 ev_queue.put(
                     {
                         "event": "replace",
@@ -1272,7 +1344,7 @@ def process_chat_message_stream(
                 "retrievalMode": rag_response.get("retrievalMode"),
                 "sources": rag_response.get("sources") or [],
                 "latencyMs": rag_response.get("latencyMs"),
-                "phaseTimings": rag_response.get("phaseTimings") or {},
+                **chat_telemetry(rag_response),
                 "timestamp": rag_response.get("timestamp") or now_iso(),
                 "action": rag_response.get("action"),
                 "actionStatus": rag_response.get("actionStatus"),
@@ -1280,6 +1352,9 @@ def process_chat_message_stream(
                 "validation": validation_obj,
                 "contextSummary": rag_response.get("contextSummary"),
             }
+            for key in ("securityBlocked", "validationPassed", "buffered", "streamed", "cacheHit", "highRisk"):
+                if key in rag_response:
+                    payload[key] = rag_response[key]
             ev_queue.put({"event": "done", "data": payload})
         except ValueError as exc:
             ev_queue.put({"event": "error", "data": {"ok": False, "status": 400, "message": str(exc)}})

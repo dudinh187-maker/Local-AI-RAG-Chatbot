@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import unicodedata
 
+from backend.nlp.intent_classifier import TECHNICAL_TOPIC_PATTERN
 from backend.nlp.text_normalizer import strip_vietnamese_tones
 
 DOMAIN_LOCK_REFUSAL = (
@@ -17,7 +18,8 @@ _DOMAIN_ALLOW_RE = re.compile(
     r"\b("
     r"168winwin|cloud|server|vps|email|mail|colocation|colo|may\s+chu|cho\s+dat|dat\s+may\s+chu|"
     r"may\s+tinh\s+online|cho\s+thue\s+may|cho\s+thue|may\s+tinh|"
-    r"datacenter|trung\s+tam\s+du\s+lieu|hosting|domain|ten\s+mien|ssl|dns|spf|dkim|"
+    rf"{TECHNICAL_TOPIC_PATTERN}|"
+    r"datacenter|trung\s+tam\s+du\s+lieu|hosting|domain|ten\s+mien|ssl|dns|"
     r"cpu|vcpu|core|ram|ssd|nvme|gpu|rtx|a100|h100|vram|bang\s+thong|bandwidth|ip\s+tinh|ip\s+public|ip\s+co\s+dinh|ip|"
     r"gia|bang\s+gia|bao\s+nhieu|chi\s+phi|ngan\s+sach|goi|dich\s+vu|cau\s+hinh|thong\s+so|"
     r"tu\s+van|so\s+sanh|khac\s+gi|dat\s+hon|re\s+hon|hieu\s+nang|bao\s+mat|on\s+dinh|uptime|sla|ddos|firewall|"
@@ -28,9 +30,9 @@ _DOMAIN_ALLOW_RE = re.compile(
     r"khieu\s+nai|nhan\s+vien|tu\s+van\s+vien|ma\s+yeu\s+cau|theo\s+doi\s+su\s+co|"
     r"singapore|my|nhat\s+ban|han\s+quoc|chau\s+au|viet\s+nam|"
     r"doanh\s+nghiep|ca\s+nhan|website|web\s+ban\s+hang|web|game\s+server|"
-    r"docker|kubernetes|k8s|odoo|erp|crm|magento|thuong\s+mai\s+dien\s+tu|ecommerce|"
+    r"odoo|erp|crm|magento|thuong\s+mai\s+dien\s+tu|ecommerce|"
     r"wordpress|woocommerce|ollama|chatbot|gemini|rag|model|7b|8b|mt4|mt5|ea|broker|tai\s+khoan\s+giao\s+dich|"
-    r"minecraft|plugin|nguoi\s+choi|n8n|workflow|webhook|sql\s+server|postgresql|postgres|mysql|redis|nginx|"
+    r"minecraft|plugin|nguoi\s+choi|n8n|workflow|webhook|sql\s+server|redis|nginx|"
     r"react|node\.?js|python|github\s+actions|self-hosted|runner|asp\.net|deploy|replication|dong\s+bo|"
     r"cdn|mang\s+private|private|node|overcommit|iops|dedicated|shared|2fa|xac\s+thuc\s+hai\s+yeu\s+to|"
     r"ban\s+quyen|hop\s+dong|nda|uy\s+tin|van\s+phong|dia\s+chi|root|quyen\s+root|"
@@ -42,13 +44,15 @@ _DOMAIN_ALLOW_RE = re.compile(
 )
 
 # Token-abuse / off-topic cues that must be rejected immediately with 0 LLM tokens
+_WEATHER_PATTERN = r"thoi\s+tiet|nhiet\s+do\s+hom\s+nay|troi\s+(?:\S+\s+){0,16}(?:bao\s+nhieu|may)\s+do"
 _HARD_OFFTOPIC_RE = re.compile(
     r"\b("
     r"viet\s+code|viet\s+chuong\s+trinh|viet\s+ham|giai\s+thuat|thuat\s+toan|leetcode|"
     r"lam\s+bai\s+tap|giai\s+toan|phuong\s+trinh|dao\s+ham|tich\s+phan|hoa\s+hoc|vat\s+ly|"
     r"viet\s+van|lam\s+tho|ke\s+chuyen|truyen\s+cuoi|kich\s+ban|bai\s+luan|essay|"
     r"dich\s+tieng|translate|ngu\s+phap\s+tieng\s+anh|"
-    r"thoi\s+tiet|du\s+bao\s+thoi\s+tiet|nau\s+an|cong\s+thuc\s+nau|mon\s+ngon|"
+    rf"{_WEATHER_PATTERN}|"
+    r"nau\s+an|cong\s+thuc\s+nau|mon\s+ngon|"
     r"bong\s+da|ty\s+so|world\s+cup|ngoai\s+hang\s+anh|xo\s+so|lo\s+de|ca\s+cuoc|"
     r"gia\s+vang|chung\s+khoan|bitcoin|crypto|coin|"
     r"xem\s+boi|tu\s+vi|cung\s+hoang\s+dao|tinh\s+yeu|du\s+lich|phuot|xem\s+phim|nghe\s+nhac|hat\s+mot\s+bai"
@@ -126,7 +130,7 @@ def check_domain_lock(
 
     # Reject finance/coding/essay/general-AI token-abuse prompts even if they loosely mention "gia"/"web"/"app"
     if has_hard_offtopic and re.search(
-        r"\b(gia\s+vang|co\s+phieu|chung\s+khoan|sjc|bitcoin|tien\s+ao|ty\s+gia\s+ngoai\s+te|viet\s+code|giai\s+toan|lam\s+tho|viet\s+van|ke\s+chuyen|bai\s+luan|leetcode|xo\s+so|bong\s+da|thoi\s+tiet)\b",
+        rf"\b(gia\s+vang|co\s+phieu|chung\s+khoan|sjc|bitcoin|tien\s+ao|ty\s+gia\s+ngoai\s+te|viet\s+code|giai\s+toan|lam\s+tho|viet\s+van|ke\s+chuyen|bai\s+luan|leetcode|xo\s+so|bong\s+da|{_WEATHER_PATTERN})\b",
         norm,
     ):
         return False, "offtopic_token_abuse"

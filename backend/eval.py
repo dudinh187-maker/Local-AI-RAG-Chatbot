@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import Any, Dict, List
 from unittest.mock import patch
 
-import requests
 
 # Ensure project root is importable when running `python backend/eval.py`
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -81,21 +80,93 @@ def check_route_match(
     return exp in act
 
 
-def check_recall_at_k(sources: list[dict], expected_sources: list[str], k: int = 3) -> bool | None:
-    if not expected_sources:
+def ir_metrics(sources, expected_sources, k=3):
+    """Binary document relevance. Duplicate chunks consume ranks but earn no extra credit."""
+    if k < 1:
+        raise ValueError("k must be positive")
+    if isinstance(expected_sources, str):
+        expected_sources = [expected_sources]
+    gold = {x.strip().casefold() for x in expected_sources or [] if x.strip()}
+    if not gold:
+        return dict.fromkeys(("hit", "recall", "precision", "mrr", "ndcg"))
+    seen = set()
+    ranks = []
+    matched = set()
+    for rank, name in enumerate(rag_names(sources), 1):
+        if name in seen:
+            continue
+        seen.add(name)
+        matches = [x for x in gold - matched if x in name]
+        if matches:
+            matched.add(max(matches, key=len))
+            ranks.append(rank)
+    top = [r for r in ranks if r <= k]
+    dcg = sum(1 / math.log2(r + 1) for r in top)
+    ideal = sum(1 / math.log2(r + 1) for r in range(1, min(k, len(gold)) + 1))
+    return dict(hit=bool(top), recall=len(top) / len(gold), precision=len(top) / k,
+                mrr=1 / ranks[0] if ranks else 0.0, ndcg=dcg / ideal)
+
+
+def rag_names(sources):
+    for source in sources or []:
+        name = source.get("file_name") if isinstance(source, dict) else source
+        if isinstance(name, str) and not name.lower().startswith("service_plans (sql)"):
+            yield name.casefold()
+
+
+def check_recall_at_k(sources, expected_sources, k=3):
+    return ir_metrics(sources, expected_sources, k)["hit"]
+
+
+def retrieval_metrics(sources, expected_sources):
+    scores = ir_metrics(sources, expected_sources)
+    return dict(hit_rate_at_1=check_recall_at_k(sources, expected_sources, 1),
+                hit_rate_at_3=scores["hit"], true_recall_at_3=scores["recall"],
+                precision_at_3=scores["precision"], mrr=scores["mrr"], ndcg_at_3=scores["ndcg"])
+
+
+def summarize_phases(results):
+    phases = {}
+    for row in results:
+        for name, value in row.get("phase_timings", {}).items():
+            if type(value) in (float, int) and math.isfinite(value):
+                phases.setdefault(name, []).append(value)
+    return {name: {"all_avg": statistics.mean(values),
+                   "positive_only_avg": statistics.mean(positive) if (positive := [v for v in values if v > 0]) else None}
+            for name, values in phases.items()}
+
+
+def record_summary(summary, dataset_name: str = "eval_set.json"):
+    try:
+        from backend.services.ai_observability_service import record_ai_evaluation
+    except Exception:
+        print("backend.services.ai_observability_service.record_ai_evaluation unavailable. Results saved locally.", file=sys.stderr)
         return None
-    rag_names = [
-        str(src.get("file_name") or "").lower()
-        for src in (sources or [])
-        if isinstance(src, dict)
-        and not str(src.get("file_name") or "").lower().startswith("service_plans (sql)")
-    ][:k]
-    if not rag_names:
-        return False
-    return any(
-        any(exp.lower() in name for name in rag_names)
-        for exp in expected_sources
+    if not callable(record_ai_evaluation):
+        print("record_ai_evaluation is not callable. Results saved locally.", file=sys.stderr)
+        return None
+    model_name = str(
+        summary.get("model")
+        or summary.get("generation_model")
+        or os.getenv("GENERATION_MODEL", "qwen2.5:3b")
     )
+    eval_tag = str(summary.get("tag") or "eval")
+    total_cases = int(summary.get("total_cases") or 0)
+    kw_acc = float(summary.get("keyword_accuracy") or 0.0)
+    passed_cases = int(summary.get("passed_cases") or round(total_cases * kw_acc / 100.0))
+    enriched_metrics = dict(summary)
+    enriched_metrics["passed_cases"] = passed_cases
+    eval_id = record_ai_evaluation(
+        model_name=model_name,
+        eval_tag=eval_tag,
+        metrics=enriched_metrics,
+        dataset_name=dataset_name,
+    )
+    if eval_id is not None:
+        print(f"Đã lưu kết quả đánh giá vào ai_evaluations (eval_id={eval_id}).")
+    else:
+        print("Không thể ghi ai_evaluations (bỏ qua fail-safe). Results saved locally.", file=sys.stderr)
+    return eval_id
 
 
 def _hashed_lexical_embedding(text: str, dim: int = 1024) -> list[float]:
@@ -141,6 +212,8 @@ def benchmark_ollama_raw(prompt: str = "Tóm tắt lợi ích của Cloud VPS tr
         },
     }
     t0 = time.perf_counter()
+    import requests
+
     resp = requests.post(OLLAMA_API_URL, json=payload, timeout=180)
     resp.raise_for_status()
     data = resp.json()
@@ -183,7 +256,16 @@ def _save_and_print_summary(tag: str, results: list[dict], out_dir: Path | None 
     recall_checked = [r for r in results if r["recall_at_3"] is not None]
     recall_at_3 = round(sum(1 for r in recall_checked if r["recall_at_3"]) / len(recall_checked) * 100, 2) if recall_checked else 0.0
 
+    # Rate summaries use percentages like legacy recall_at_3. MRR and nDCG are unit scores.
+    metrics = {}
+    for key in retrieval_metrics([], []):
+        values = [r[key] for r in recall_checked if r.get(key) is not None]
+        scale = 1 if key in ("mrr", "ndcg_at_3") else 100
+        metrics[key] = round(statistics.mean(values) * scale, 4) if values else 0.0
+    metrics["hit_rate_at_3"] = recall_at_3
     summary = {
+        **metrics,
+        "phase_timings": summarize_phases(results),
         "tag": tag,
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "total_cases": total,
@@ -207,7 +289,9 @@ def _save_and_print_summary(tag: str, results: list[dict], out_dir: Path | None 
     print(f"BÁO CÁO TỔNG HỢP [{tag}] ({total} test cases)")
     print("=" * 68)
     print(f"- Routing Accuracy   : {summary['routing_accuracy']:.1f}% ({sum(1 for r in route_checked if r['route_ok'])}/{len(route_checked)})")
-    print(f"- Retrieval Recall@3 : {summary['recall_at_3']:.1f}% ({sum(1 for r in recall_checked if r['recall_at_3'])}/{len(recall_checked)})")
+    print(f"- Retrieval Hit@3 : {summary['recall_at_3']:.1f}% ({sum(1 for r in recall_checked if r['recall_at_3'])}/{len(recall_checked)})")
+    print(f"- Hit@1={summary['hit_rate_at_1']:.2f}% | True Recall@3={summary['true_recall_at_3']:.2f}% "
+          f"| Precision@3={summary['precision_at_3']:.2f}% | MRR={summary['mrr']:.4f} | nDCG@3={summary['ndcg_at_3']:.4f}")
     print(f"- Keyword Accuracy   : {summary['keyword_accuracy']:.1f}%")
     print(f"- Faithfulness Rate  : {summary['faithfulness_rate']:.1f}%")
     print(f"- No-Bleed Accuracy  : {summary['no_bleed_accuracy']:.1f}%")
@@ -245,6 +329,8 @@ def run_eval_against_api(
     model: str | None = None,
     mode: str | None = None,
 ) -> dict[str, Any]:
+    import requests
+
     cases = json.loads(eval_file.read_text(encoding="utf-8"))
     results = []
 
@@ -298,7 +384,8 @@ def run_eval_against_api(
             action=str(resp_json.get("action") or ""),
             action_status=resp_json.get("actionStatus"),
         )
-        recall_ok = check_recall_at_k(sources, case.get("expected_sources") or [], k=3)
+        scores = retrieval_metrics(sources, case.get("expected_sources") or case.get("expected_source"))
+        recall_ok = scores["hit_rate_at_3"]
         kw_ok = check_keywords(answer, case.get("expected_keywords", []))
         no_bleed = check_forbidden(answer, case.get("forbidden_keywords", []))
         violations = (validation.get("violations") or []) if isinstance(validation, dict) else []
@@ -311,6 +398,8 @@ def run_eval_against_api(
             "expected_route": expected_route,
             "actual_route": actual_route,
             "route_ok": route_ok,
+            **scores,
+            "phase_timings": phase_timings,
             "recall_at_3": recall_ok,
             "kw_ok": kw_ok,
             "faithfulness_ok": faith_ok,
@@ -469,7 +558,8 @@ def run_eval_offline(eval_file: Path, tag: str) -> dict[str, Any]:
                 action=str(resp_json.get("action") or ""),
                 action_status=resp_json.get("actionStatus"),
             )
-            recall_ok = check_recall_at_k(sources, case.get("expected_sources") or [], k=3)
+            scores = retrieval_metrics(sources, case.get("expected_sources") or case.get("expected_source"))
+            recall_ok = scores["hit_rate_at_3"]
             kw_ok = check_keywords(answer, case.get("expected_keywords", []))
             no_bleed = check_forbidden(answer, case.get("forbidden_keywords", []))
             violations = (validation.get("violations") or []) if isinstance(validation, dict) else []
@@ -482,6 +572,8 @@ def run_eval_offline(eval_file: Path, tag: str) -> dict[str, Any]:
                 "expected_route": expected_route,
                 "actual_route": actual_route,
                 "route_ok": route_ok,
+                **scores,
+                "phase_timings": phase_timings,
                 "recall_at_3": recall_ok,
                 "kw_ok": kw_ok,
                 "faithfulness_ok": faith_ok,
@@ -508,6 +600,7 @@ if __name__ == "__main__":
     parser.add_argument("--mode", default=None, help="Chế độ model: base hoặc finetuned")
     parser.add_argument("--offline", action="store_true", help="Chạy benchmark in-process trên InMemoryPostgres (không cần Docker/Ollama)")
     parser.add_argument("--ollama-only", action="store_true", help="Chỉ đo tốc độ raw của Ollama")
+    parser.add_argument("--record-db", action="store_true")
     args = parser.parse_args()
 
     if args.ollama_only:
@@ -515,6 +608,8 @@ if __name__ == "__main__":
         metrics = benchmark_ollama_raw()
         print(json.dumps(metrics, indent=2, ensure_ascii=False))
     elif args.offline:
-        run_eval_offline(Path(args.eval_file), args.tag)
+        metrics = run_eval_offline(Path(args.eval_file), args.tag)
     else:
-        run_eval_against_api(Path(args.eval_file), args.api_url, args.tag, model=args.model, mode=args.mode)
+        metrics = run_eval_against_api(Path(args.eval_file), args.api_url, args.tag, model=args.model, mode=args.mode)
+    if args.record_db:
+        record_summary(metrics, dataset_name=Path(args.eval_file).name)

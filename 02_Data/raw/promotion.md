@@ -33,9 +33,11 @@
   - Hỗ trợ nâng cấp băng thông trong nước hoặc tặng thêm 01 địa chỉ IP tĩnh cho khách hàng thuê từ 1/2 tủ Rack trở lên.
 - **Ưu đãi dịch vụ Cloud Backup & CDN:**
   - Giảm **10% – 15%** phí dịch vụ Cloud Backup khi đăng ký kèm cùng chu kỳ với gói Cloud VPS hoặc Cloud Server.
+  - Hỗ trợ **dùng thử miễn phí 07 ngày** cho dịch vụ Cloud Backup (chính sách chuẩn, khách hàng có thể kiểm tra lịch sao lưu định kỳ tối Thứ 7 hàng tuần lưu 02 bản gần nhất trước khi gia hạn).
   - Miễn phí gói dùng thử dung lượng băng thông CDN cho khách hàng triển khai website hoặc sự kiện livestream mới.
 
 ## Điều kiện chung và Quy định áp dụng Khuyến mãi tại 168winwin
+- **Thuế VAT:** Toàn bộ giá niêm yết trên bảng giá và chương trình khuyến mãi **CHƯA bao gồm thuế VAT** (áp dụng **10%** hoặc **8%** theo quy định hiện hành khi xuất hóa đơn GTGT).
 - **Phạm vi áp dụng:** Các chương trình khuyến mãi trên áp dụng cho khách hàng đăng ký mới hoặc gia hạn đúng hạn theo chu kỳ thanh toán quy định; không áp dụng cộng dồn đồng thời nhiều chương trình giảm giá trên cùng một dịch vụ.
 - **Quy định về hoàn tiền và hủy dịch vụ:** Thời gian sử dụng được tặng thêm không có giá trị quy đổi thành tiền mặt. Trong trường hợp khách hàng hủy dịch vụ trước hạn hợp đồng đã hưởng khuyến mãi, giá trị hoàn lại (nếu có) sẽ được tính dựa trên đơn giá gốc chưa khuyến mãi của số tháng đã sử dụng.
 - **Cập nhật ưu đãi theo thời điểm:** Đối với các chương trình khuyến mãi ngắn hạn theo từng tháng/quý hoặc chiết khấu riêng cho dự án lớn, hệ thống sẽ ưu tiên áp dụng thông tin khuyến mãi đính kèm trực tiếp trên từng gói cước trong bảng giá hoặc báo giá chính thức từ bộ phận kinh doanh.

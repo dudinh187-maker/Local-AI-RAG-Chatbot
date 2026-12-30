@@ -23,7 +23,17 @@ from backend.database.connection import get_connection
 from backend.nlp.entity_extractor import UNKNOWN_VALUE, EntityExtractionResult, extract_entities
 from backend.nlp.intent_classifier import IntentResult, IntentType
 from backend.nlp.text_normalizer import normalize_vietnamese_text, strip_vietnamese_tones
-from backend.services.sql_service import get_all_service_plans, parse_vietnamese_budget
+from backend.services.sql_service import (
+    bind_sql_turn,
+    get_all_service_plans,
+    is_catalog_overview,
+    is_email_only,
+    is_ram_upgrade,
+    is_web_sizing_request,
+    parse_vietnamese_budget,
+    price_operation,
+    web_sizing_questions,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -171,8 +181,11 @@ _CONTEXT_RECAP_RE = re.compile(
     r"toi\s+vua\s+hoi\s+gi|"
     r"ngan\s+sach\s+(?:cua\s+toi|hien\s+tai|luc\s+nay)(?:\s+(?:la|toi\s+bao))?(?:\s+la)?\s+bao\s+nhieu|"
     r"ngan\s+sach\s+luc\s+nay\s+(?:toi|minh|em)\s+bao\s+la\s+bao\s+nhieu|"
-    r"tom\s+tat\s+(?:lai\s+)?(?:toan\s+bo\s+)?(?:nhu\s+cau|cac\s+dich\s+vu|dich\s+vu)|"
-    r"nhac\s+lai\s+(?:giup\s+)?(?:toi|minh|em)\s+(?:ngan\s+sach|nhu\s+cau|goi)|"
+    r"tom\s+tat\s+(?:lai\s+)?(?:toan\s+bo\s+)?(?:nhu\s+cau|cac\s+dich\s+vu|dich\s+vu|phien|cuoc\s+tro\s+chuyen|thong\s+tin)|"
+    r"nhac\s+lai\s+(?:giup\s+)?(?:toi|minh|em)\s+(?:ngan\s+sach|nhu\s+cau|goi|muc\s+dich|thong\s+tin|sdt|so\s+dien\s+thoai)|"
+    r"(?:ban\s+)?con\s+nho\s+(?:muc\s+dich|ngan\s+sach|yeu\s+cau|nhu\s+cau|goi|sdt|so\s+dien\s+thoai)|"
+    r"so\s+dien\s+thoai\s+cua\s+toi(?:\s+da\s+gui(?:\s+cho\s+ban)?)?\s+(?:la|o)|"
+    r"co\s+can\s+toi\s+gui\s+lai\s+(?:sdt|so\s+dien\s+thoai)|"
     r"(?:yeu\s+cau\s+ban\s+dau|ban\s+dau\s+toi\s+noi).{0,60}(?:con\s+nho\s+khong|bao\s+nhieu)|"
     r"(?:dat\s+o\s+dau).{0,30}ngan\s+sach\s+bao\s+nhieu|"
     r"co\s+goi\s+.{0,40}\s+nao\s+(?:toi|minh|em)\s+vua\s+hoi\s+khong"
@@ -243,8 +256,9 @@ _POLITE_FILLER_RE = re.compile(
 _GENERAL_DISCOVERY_RE = re.compile(
     r"\b(la\s*gi|co\s*nhung\s*dich\s*vu|(?:nhung|cac)\s*dich\s*vu\s*(?:nao|gi)|danh\s*muc\s*dich\s*vu|cung\s*cap\s*nhung\s*gi|gioi\s*thieu\s*(?:ve\s*)?(?:168winwin|dich\s*vu)|dia\s*chi\s*van\s*phong|van\s*phong|uy\s*tin|cong\s+ty\s+hay\s+ca\s+nhan|cho\s+thue\s+may\s+tinh\s+online|may\s+tinh\s+online)\b"
 )
-_CATALOG_OVERVIEW_SQL_RE = re.compile(
-    r"\b(co\s*nhung\s*dich\s*vu|(?:nhung|cac)\s*dich\s*vu\s*(?:nao|gi)|danh\s*muc\s*dich\s*vu|cung\s*cap\s*nhung\s*gi|gioi\s*thieu\s*(?:ve\s*)?dich\s*vu)\b"
+_TECH_TOPIC_RE = re.compile(
+    r"\b(?:k8s|kubernetes|stateful\s*set|postgres(?:ql)?|tls(?:\s*1\.3)?|spf|rfc\s*7208|"
+    r"bgp\s*4?|waf|owasp|rpo|rto|prometheus)\b"
 )
 
 _FALLBACK_PLAN_NAMES_RE = re.compile(
@@ -547,6 +561,67 @@ class DialogueManager:
                 target_services=target_services,
             )
 
+        # Technical topics and concrete SQL questions take precedence over a stale
+        # pending option or a recall hint from an earlier turn.
+        budget = parse_vietnamese_budget(clean_msg)
+        if _TECH_TOPIC_RE.search(raw_norm):
+            asks_for_plan = budget is not None or bool(explicit_plans_in_msg)
+            return DialogueDecision(
+                action=DialogueAction.CONSULT_SERVICE if asks_for_plan else DialogueAction.RETRIEVE_RAG,
+                reason="Câu hỏi chuyên môn cần tài liệu kỹ thuật.",
+                confidence=0.93,
+                needs_sql=asks_for_plan,
+                needs_rag=True,
+                target_services=target_services,
+            )
+
+        if is_catalog_overview(raw_norm):
+            return DialogueDecision(
+                action=DialogueAction.QUERY_DATABASE,
+                reason="CATALOG_OVERVIEW",
+                confidence=0.97,
+                needs_sql=True,
+            )
+
+        if is_web_sizing_request(raw_norm) and ctx.budget_vnd is None:
+            return DialogueDecision(
+                action=DialogueAction.ASK_MORE_INFO,
+                reason="Cần thêm thông tin để chọn cấu hình cho website bán hàng.",
+                confidence=0.92,
+                missing_slots=web_sizing_questions(rejected_plans=ctx.rejected_plans),
+                target_services=["Cloud VPS", "Cloud Server"],
+            )
+
+        email_only = is_email_only(raw_norm)
+        if email_only:
+            target_services = ["Email Server"]
+        email_sizing = email_only and re.search(r"\b\d+\s*(?:nhan vien|nguoi|user|tai khoan)\b", raw_norm)
+        budget_selection = budget is not None and (
+            (re.search(r"\bvps\b", raw_norm) and re.search(r"\b(?:vn|viet nam|noi dia|trong nuoc)\b", raw_norm))
+            or re.search(r"\b(?:goi gpu|gpu phu hop)\b", raw_norm)
+        )
+        ram_upgrade = (
+            is_ram_upgrade(raw_norm)
+            and (budget is not None or ctx.budget_vnd is not None)
+            and not _matches_any(_EXTRA_RAG_WITH_SQL_RE, raw_norm, norm_text)
+        )
+        # Keep constrained plan searches on the synchronous SQL path so a
+        # rejected row cannot take a place in a limited shortlist before filtering.
+        filter_rejections = (
+            bool(ctx.rejected_plans)
+            and (budget is not None or re.search(r"\b(?:cac goi|bang gia|re hon|manh hon|cao hon)\b", raw_norm))
+            and not _matches_any(_TECH_RAG_QUESTION_RE, raw_norm, norm_text)
+            and not _matches_any(_COMPARE_CUE_RE, raw_norm, norm_text)
+        )
+        if price_operation(raw_norm) or email_sizing or budget_selection or ram_upgrade or filter_rejections:
+            return DialogueDecision(
+                action=DialogueAction.QUERY_DATABASE,
+                reason="Tra cứu gói và tính giá theo yêu cầu hiện tại.",
+                confidence=0.96,
+                needs_sql=True,
+                target_services=target_services,
+            )
+
         # 4b. State-machine deterministic actions for pending_options replies ("4", "gói 2", "không", "ở Hà Nội")
         if pending_resolution:
             rtype = pending_resolution.get("type")
@@ -826,17 +901,12 @@ class DialogueManager:
 
             # General overview/definition discovery questions route to retrieve_rag (step 12)
             if intent.primary_intent == IntentType.SERVICE_DISCOVERY and _matches_any(_GENERAL_DISCOVERY_RE, raw_norm, norm_text) and not explicit_plans:
-                is_catalog_overview = _matches_any(_CATALOG_OVERVIEW_SQL_RE, raw_norm, norm_text) and not _matches_any(
-                    _TECH_RAG_QUESTION_RE, raw_norm, norm_text
-                )
-                overview_targets = [] if (is_catalog_overview and not services_in_msg) else target_services
                 return DialogueDecision(
                     action=DialogueAction.RETRIEVE_RAG,
                     reason="Câu hỏi tìm hiểu tổng quan dịch vụ hoặc công nghệ từ kho tri thức RAG.",
                     confidence=max(intent.confidence, 0.82),
-                    needs_sql=is_catalog_overview,
                     needs_rag=True,
-                    target_services=overview_targets,
+                    target_services=target_services,
                 )
 
             current_entities = turn_entities if turn_entities is not None else extract_entities(clean_msg, history=None)
@@ -1111,7 +1181,7 @@ def decide_action(
     pending_resolution: dict | None = None,
     turn_entities: EntityExtractionResult | None = None,
 ) -> DialogueDecision:
-    return _default_dialogue_manager.decide_action(
+    decision = _default_dialogue_manager.decide_action(
         message,
         ctx,
         intent,
@@ -1120,6 +1190,8 @@ def decide_action(
         pending_resolution=pending_resolution,
         turn_entities=turn_entities,
     )
+    bind_sql_turn(message, ctx if decision.needs_sql and not decision.needs_rag else None)
+    return decision
 
 
 def persist_dialogue_action(

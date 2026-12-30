@@ -201,7 +201,7 @@ def retrieve(question: str, include_draft: bool = False, top_k: int | None = Non
     )
     cached_rag = RAG_RETRIEVAL_CACHE.get(rag_cache_key)
     if cached_rag is not None:
-        return dict(cached_rag)
+        return {**cached_rag, "embed_ms": 0.0}
 
     # 1. Fail fast if DB circuit breaker is already open before calling BGE-M3
     if is_db_circuit_open():

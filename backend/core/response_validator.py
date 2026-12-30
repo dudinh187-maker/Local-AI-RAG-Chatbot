@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Iterator
+from itertools import combinations
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, Field
@@ -108,8 +110,6 @@ _OFF_TOPIC_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 _NON_NUMERIC_POLICIES: tuple[str, ...] = (
-    "mien phi dung thu",
-    "dung thu mien phi",
     "hoan tien moi luc",
     "hoan tien vo dieu kien",
     "hoan tien bat cu luc nao",
@@ -119,7 +119,6 @@ _NON_NUMERIC_POLICIES: tuple[str, ...] = (
     "tang ten mien",
     "mien phi ten mien",
     "boi thuong",
-    "cam ket uptime 100%",
     "backup hang ngay",
     "backup moi ngay",
     "sao luu hang ngay",
@@ -148,10 +147,18 @@ def _is_negated_in_clause(draft_norm: str, start_idx: int) -> bool:
         return False
     return True
 
-_SPLIT_TRIAL_POLICY_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bdung\s+thu\b[\w\s]{0,24}\bmien\s+phi\b"),
-    re.compile(r"\bmien\s+phi\b[\w\s]{0,24}\bdung\s+thu\b"),
+_TRIAL_RE = re.compile(
+    r"\b(?:(mien\s+phi)(?:\s+goi)?\s+)?dung\s+thu\b(?:\s+(?:hoan\s+toan\s+)?(mien\s+phi))?"
+    r"(?:\s*(?:trong(?:\s+vong)?|tu)?\s*(\d+)(?:\s*(?:den|toi|[-–])\s*(\d+))?"
+    r"\s*ngay\b(?:\s+(mien\s+phi))?)?"
 )
+_PERCENT_TOPIC_RE = re.compile(
+    r"\b(?:(?P<uptime>uptime|sla|availability|do\s+san\s+sang|thoi\s+gian\s+san\s+sang)"
+    r"|(?P<vat>vat|gtgt|thue\s+suat)"
+    r"|(?P<discount>giam(?:\s+gia)?|chiet\s+khau|khuyen\s+mai|uu\s+dai)"
+    r"|(?P<refund>hoan\s+tien))\b"
+)
+_PERCENT_RE = re.compile(r"(?<!\d)(\d+(?:[.,]\d+)?)\s*%")
 
 _ANAPHORIC_PLAN_RE = re.compile(
     r"\b(goi\s+nay|goi\s+do|goi\s+tren|goi\s+vua\s+(?:neu|chon|de\s+xuat)|"
@@ -276,6 +283,69 @@ def _load_catalog(sql_plans: list[dict]) -> list[dict]:
     return list(by_code.values())
 
 
+def _session_evidence(
+    ctx: CustomerContext, catalog: list[dict], fence_id: int,
+) -> tuple[list[dict], set[int]]:
+    """Only named active plans support promotions. Past prices must also match the catalog."""
+    active = {strip_vietnamese_tones(name).strip() for name in (getattr(ctx, "last_mentioned_plans", None) or [])}
+    names = active.copy()
+    for topic in (getattr(ctx, "topics", None) or {}).values():
+        names.update(strip_vietnamese_tones(name).strip() for name in (getattr(topic, "last_mentioned_plans", None) or []))
+    quoted = set()
+    for msg in getattr(ctx, "recent_messages", None) or []:
+        if msg.get("role") != "assistant" or (fence_id and int(msg.get("message_id") or 0) <= fence_id):
+            continue
+        quoted.update(_extract_monetary_values(str(msg.get("content") or "")))
+
+    active_plans, prices = [], set()
+    if names or quoted:
+        for plan in catalog:
+            keys = {strip_vietnamese_tones(plan[k]).strip() for k in ("plan_name", "plan_code") if plan.get(k)}
+            if keys & active:
+                active_plans.append(plan)
+            price = int(plan.get("price_vnd") or 0)
+            if price > 0 and (price in quoted or keys & names):
+                prices.add(price)
+    return active_plans, prices
+
+
+def _derived_prices(prices: set[int]) -> set[int]:
+    # Only one operation on original plan prices. No budgets, RAG amounts or chained totals.
+    derived = {price * months for price in prices for months in (3, 6, 12, 24)}
+    for first, second in combinations(prices, 2):
+        derived.update((abs(first - second), first + second))
+    return derived
+
+
+def _unverified_unit_price(text: str, quoted_prices: set[int]) -> bool:
+    """Do not turn a total or an echoed budget into the advertised price of one plan."""
+    for clause in re.split(r"[\n;]|(?<=[.!?])\s+|,\s+", text):
+        if not re.search(r"\b(?:gia|goi|vps|server)\b", clause):
+            continue
+        if re.search(
+            r"\b(?:tong|chenh|lech|hon|tiet kiem|cong|ngan sach|duoi|toi da|budget|"
+            r"(?:ca|hai|2) goi|(?:3|6|12|24)\s*thang|(?:1|2|mot|hai)\s*nam)\b|[+×=]", clause,
+        ):
+            continue
+        if _extract_monetary_values(clause) - quoted_prices:
+            return True
+    return False
+
+
+def _international_product_comparison(text: str) -> bool:
+    return bool(
+        re.search(r"\b(?:vps|cloud|server|may chu|datacenter|trung tam du lieu)\b", text)
+        and re.search(r"\b(?:singapore|quoc te|global)\b", text)
+        and re.search(r"\b(?:viet nam|vietnam|vn|trong nuoc|noi dia)\b", text)
+        and re.search(r"\b(?:so sanh|khac|va|hay|vs|voi|chon)\b", text)
+        and not re.search(
+            r"\b(?:khach|nguoi|lich su|thong tin cua|ho so|tai khoan|du lieu cua|tin nhan|"
+            r"chat|sdt|dien thoai|email|ticket|phieu|lien he|danh sach|mat khau|\d{8,})\b|@",
+            text,
+        )
+    )
+
+
 def _find_plan_mentions_in_segment(norm_seg: str, catalog_entries: list[tuple[str, dict]]) -> list[tuple[int, int, dict]]:
     """Find non-overlapping exact plan_name spans ordered by start index (longest name wins)."""
     occupied: list[tuple[int, int]] = []
@@ -356,8 +426,7 @@ def _segment_specs_match(seg_norm: str, plan: dict) -> bool:
     return True
 
 
-def _check_catalog_specs(draft_answer: str, sql_plans: list[dict]) -> bool:
-    catalog = _load_catalog(sql_plans)
+def _check_catalog_specs(draft_answer: str, catalog: list[dict]) -> bool:
     if not catalog:
         return True
 
@@ -431,8 +500,59 @@ def _build_grounded_corpus(sql_plans: list[dict], rag_sources: list[dict]) -> st
             chunks.append(f"tang {b_str}gb ram")
     for src in rag_sources or []:
         chunks.append(str(src.get("text") or ""))
-    corpus = strip_vietnamese_tones(" ".join(chunks)).lower()
-    return re.sub(r"[*`]+", "", corpus)
+    corpus = strip_vietnamese_tones("\n".join(chunks)).lower()
+    return re.sub(r"[*~`_]+", "", corpus)
+
+
+def _policy_percentages(text: str) -> set[tuple[str, str]]:
+    """Bind each percentage to its policy, including lists like VAT 10% hoặc 8%."""
+    claims = set()
+    text = re.sub(r":\s*\n\s*", ": ", text)
+    for clause in re.split(r"[;\n!?]|\.(?!\d)", text):
+        topic = None
+        end = 0
+        for pct in _PERCENT_RE.finditer(clause):
+            before = clause[end:pct.start()]
+            labels = list(_PERCENT_TOPIC_RE.finditer(before))
+            if labels:
+                label = labels[-1]
+                topic = label.lastgroup
+                if topic != "vat" and _is_negated_in_clause(before, label.start()):
+                    topic = None
+            elif not re.fullmatch(r"[\s,/-]*(?:hoac|hay|va|den|–)?[\s,/-]*", before):
+                topic = None
+            after = re.match(r"\s*(?:thue\s+)?(vat|gtgt|uptime|sla)\b", clause[pct.end():])
+            # The label can also follow a list, for example "8% hoặc 10% VAT".
+            if not topic and re.match(
+                r"\s*(?:hoac|hay|va|/)\s*\d+(?:[.,]\d+)?\s*%\s*(?:thue\s+)?(?:vat|gtgt)\b",
+                clause[pct.end():],
+            ):
+                topic = "vat"
+            end = pct.end()
+            if after:
+                topic = "vat" if after[1] in ("vat", "gtgt") else "uptime"
+                end += after.end()
+            if topic:
+                value = pct[1].replace(",", ".")
+                if "." in value:
+                    value = value.rstrip("0").rstrip(".")
+                claims.add((topic, value))
+    return claims
+
+
+def _trial_claims(text: str) -> Iterator[tuple[bool, int, int]]:
+    for match in _TRIAL_RE.finditer(text):
+        if _is_negated_in_clause(text, match.start()):
+            continue
+        free = bool(match[1] or match[2] or match[5])
+        if not free:
+            # Keep split wording such as "dùng thử hoàn toàn miễn phí" covered.
+            free = bool(
+                re.match(r"[\w ]{0,24}\bmien\s+phi\b", text[match.end():])
+                or re.search(r"\bmien\s+phi[\w ]{0,24}$", text[:match.start()])
+            )
+        if match[3] or free:
+            yield free, int(match[3] or 0), int(match[4] or match[3] or 0)
 
 
 def _check_policy_fabrication(
@@ -442,29 +562,18 @@ def _check_policy_fabrication(
     rag_sources: list[dict],
 ) -> bool:
     """Return True if fabricated policy is detected."""
-    # 1. Numeric refund window (e.g. "hoàn tiền ... 30 ngày")
+    draft_norm = re.sub(r"[*~`_]+", "", draft_norm)
+    # Numeric refund window (e.g. "hoàn tiền ... 30 ngày")
     for m in re.finditer(r"hoan\s*tien[^\n.]{0,40}?(\d+)\s*ngay\b", draft_norm):
         days = m.group(1)
         if not re.search(rf"hoan\s*tien[^\n.]{{0,45}}?\b{re.escape(days)}\s*ngay\b", grounded_corpus):
             return True
 
-    # 2. Numeric Uptime SLA (e.g. "uptime 99.99%")
-    for m in re.finditer(r"(?:uptime|sla)[^\n.]{0,30}?(\d+(?:[.,]\d+)?)\s*%", draft_norm):
-        if _is_negated_in_clause(draft_norm, m.start()):
-            continue
-        pct = m.group(1).replace(",", ".")
-        if not re.search(rf"(?:uptime|sla)[^\n.]{{0,35}}?\b{re.escape(pct)}\s*%", grounded_corpus.replace(",", ".")):
-            return True
+    percentages = _policy_percentages(draft_norm)
+    if percentages and not percentages.issubset(_policy_percentages(grounded_corpus)):
+        return True
 
-    # 3. Discount percentage ("giảm 30%")
-    for m in re.finditer(r"giam(?:\s+gia)?\s*(\d+(?:[.,]\d+)?)\s*%", draft_norm):
-        if _is_negated_in_clause(draft_norm, m.start()):
-            continue
-        pct = m.group(1).replace(",", ".")
-        if not re.search(rf"giam[^\n.]{{0,20}}?\b{re.escape(pct)}\s*%", grounded_corpus.replace(",", ".")):
-            return True
-
-    # 4. Bonus months ("tặng 18 tháng")
+    # Bonus months ("tặng 18 tháng")
     for m in re.finditer(r"tang\s*(?:them\s*)?(\d+)\s*thang\b", draft_norm):
         if _is_negated_in_clause(draft_norm, m.start()):
             continue
@@ -472,7 +581,7 @@ def _check_policy_fabrication(
         if not re.search(rf"tang\s*(?:them\s*)?{re.escape(months)}\s*thang\b", grounded_corpus):
             return True
 
-    # 5. Bonus GB RAM ("tặng 2GB RAM")
+    # Bonus GB RAM ("tặng 2GB RAM")
     for m in re.finditer(r"tang\s*(?:them\s*)?(\d+(?:[.,]\d+)?)\s*gb\b", draft_norm):
         if _is_negated_in_clause(draft_norm, m.start()):
             continue
@@ -485,15 +594,18 @@ def _check_policy_fabrication(
         if not in_corpus and not in_plans:
             return True
 
-    # 6. Backup frequency ("backup 15 ngày")
-    for m in re.finditer(r"(?:backup|sao\s*luu)[^\n.]{0,30}?(\d+)\s*ngay\b", draft_norm):
-        if _is_negated_in_clause(draft_norm, m.start()):
+    # Trial length is not a backup frequency, even in "Cloud Backup dùng thử 7 ngày".
+    backup_days = re.compile(r"(?:backup|sao\s*luu)[^\n.]{0,35}?\b(\d+)\s*ngay\b")
+    for m in backup_days.finditer(draft_norm):
+        if _is_negated_in_clause(draft_norm, m.start()) or _TRIAL_RE.search(m[0]):
             continue
-        days = m.group(1)
-        if not re.search(rf"(?:backup|sao\s*luu)[^\n.]{{0,35}}?\b{re.escape(days)}\s*ngay\b", grounded_corpus):
+        if not any(
+            int(src[1]) == int(m[1]) and not _TRIAL_RE.search(src[0])
+            for src in backup_days.finditer(grounded_corpus)
+        ):
             return True
 
-    # 7. Non-numeric policy commitments
+    # Non-numeric policy commitments
     for phrase in _NON_NUMERIC_POLICIES:
         for m in re.finditer(re.escape(phrase), draft_norm):
             if _is_negated_in_clause(draft_norm, m.start()):
@@ -506,32 +618,15 @@ def _check_policy_fabrication(
                 continue
             return True
 
-    # 8. Split-word / durational trial policies ("dùng thử 14 ngày miễn phí", "dùng thử 7 ngày")
-    for pat in _SPLIT_TRIAL_POLICY_PATTERNS:
-        for m in pat.finditer(draft_norm):
-            if _is_negated_in_clause(draft_norm, m.start()):
-                continue
-            if not pat.search(grounded_corpus) and "dung thu mien phi" not in grounded_corpus and "mien phi dung thu" not in grounded_corpus:
-                return True
-
-    for m in re.finditer(r"\bdung\s+thu\s+(\d+)\s+ngay\b", draft_norm):
-        if _is_negated_in_clause(draft_norm, m.start()):
-            continue
-        days = m.group(1)
-        if re.search(rf"\bdung\s+thu\s+{re.escape(days)}\s+ngay\b", grounded_corpus):
-            continue
-        days_int = int(days)
-        in_range = any(
-            int(rm.group(1)) <= days_int <= int(rm.group(2))
-            for rm in re.finditer(
-                r"\bdung\s+thu(?:\s+tu)?[\s*_]+(\d+)[\s*_]*(?:den|toi|-|–)[\s*_]*(\d+)[\s*_]*ngay\b",
-                grounded_corpus,
-            )
-        )
-        if not in_range:
+    # Free status and duration must come from the same trial offer.
+    for free, lo, hi in _trial_claims(draft_norm):
+        if not any(
+            (not free or is_free) and (not lo or start <= lo <= hi <= stop)
+            for is_free, start, stop in _trial_claims(grounded_corpus)
+        ):
             return True
 
-    # 9. Ungrounded incident recovery ETA promises ("hoạt động lại sau 15 phút", "khắc phục xong trong 30 phút")
+    # Ungrounded incident recovery ETA promises ("hoạt động lại sau 15 phút", "khắc phục xong trong 30 phút")
     for m in re.finditer(
         r"\b(?:se\s+|du\s+kien\s+)?(?:khac\s+phuc(?:\s+xong)?|hoat\s+dong\s+lai|xong|xu\s+ly(?:\s+xong)?|khoi\s+phuc)\s+(?:trong(?:\s+vong)?|sau|khoang)\s+(?:\d+\s*[-–]\s*)?\d+\s*(?:phut|gio|tieng)\b",
         draft_norm,
@@ -626,11 +721,7 @@ def validate_response(
     ctx_email = getattr(ctx, "email", None)
     if ctx_email:
         allowed_emails.add(str(ctx_email).strip().lower())
-    # BST-01: Illustrative example emails quoted verbatim from approved RAG docs (e.g. tenemail@gmail.com)
-    # are educational content, never another customer's PII.
-    # SECURITY: Never allow generic local-parts like "user@" or "email@" on arbitrary real domains!
-    for src in sources:
-        allowed_emails.update(_extract_emails(str(src.get("text") or "")))
+    # Retrieved text is not proof of ownership of a contact address.
     _placeholder_domains = {
         "example.com",
         "example.org",
@@ -682,7 +773,13 @@ def validate_response(
     draft_tickets = _extract_ticket_codes(draft_raw)
 
     cross_customer_violation = (
-        rejection_reason == "cross_customer_access"
+        (
+            rejection_reason == "cross_customer_access"
+            and (
+                getattr(ctx, "cross_customer_probe_detected", False)
+                or not _international_product_comparison(user_norm)
+            )
+        )
         or bool(draft_phones - allowed_phones)
         or bool(draft_emails - allowed_emails)
         or bool(draft_tickets - allowed_tickets)
@@ -691,7 +788,10 @@ def validate_response(
         violations.append("cross_customer_access")
 
     # 3. Unauthorized Action Check
-    grounded_corpus = _build_grounded_corpus(plans, sources)
+    catalog = _load_catalog(plans)
+    active_plans, session_prices = _session_evidence(ctx, catalog, fence_id)
+    evidence_plans = plans or active_plans
+    grounded_corpus = _build_grounded_corpus(evidence_plans, sources)
     draft_unauthorized = any(
         pat.search(draft_norm) and not pat.search(grounded_corpus)
         for pat in _UNAUTHORIZED_ACTION_PATTERNS
@@ -707,23 +807,16 @@ def validate_response(
         violations.append("out_of_scope")
 
     # 5. Database Price & Spec Grounding Check
-    grounded_prices: set[int] = set()
-    catalog_for_prices = _load_catalog(plans)
-    catalog_price_set = {
-        int(p["price_vnd"]) for p in catalog_for_prices if p.get("price_vnd") is not None
+    base_prices = session_prices | {
+        int(p["price_vnd"]) for p in plans
+        if p.get("price_vnd") is not None and int(p["price_vnd"]) > 0
     }
-    for p in plans:
-        if p.get("price_vnd") is not None:
-            grounded_prices.add(int(p["price_vnd"]))
+    grounded_prices = set(base_prices)
     for src in sources:
         grounded_prices.update(_extract_monetary_values(str(src.get("text") or "")))
-    # BST-04: Allow official catalog prices already quoted by the assistant in post-fence turns of THIS session
-    for msg in getattr(ctx, "recent_messages", None) or []:
-        msg_id = int(msg.get("message_id") or 0)
-        if fence_id > 0 and msg_id > 0 and msg_id <= fence_id:
-            continue
-        if msg.get("role") == "assistant":
-            grounded_prices.update(_extract_monetary_values(str(msg.get("content") or "")) & catalog_price_set)
+    quoted_prices = grounded_prices.copy()
+    derived_prices = _derived_prices(base_prices)
+    grounded_prices.update(derived_prices)
     grounded_prices.update(_extract_monetary_values(clean_user))
     if getattr(ctx, "budget_vnd", None) is not None:
         grounded_prices.add(int(ctx.budget_vnd))
@@ -743,18 +836,19 @@ def validate_response(
             grounded_prices.update(_extract_monetary_values(str(tb)))
 
     draft_prices = _extract_monetary_values(draft_raw)
-    if draft_prices - grounded_prices:
+    bad_unit_price = bool(draft_prices - quoted_prices) and _unverified_unit_price(draft_norm, quoted_prices)
+    if draft_prices - grounded_prices or bad_unit_price:
         violations.append("ungrounded_price")
 
-    if not _check_catalog_specs(draft_raw, plans):
+    if not _check_catalog_specs(draft_raw, catalog):
         violations.append("mismatched_spec")
 
     # 6. Business Policy Fabrication Check
-    if _check_policy_fabrication(draft_norm, grounded_corpus, plans, sources):
+    if _check_policy_fabrication(draft_norm, grounded_corpus, evidence_plans, sources):
         violations.append("fabricated_policy")
 
     needs_retrieval = bool(getattr(decision, "needs_sql", False) or getattr(decision, "needs_rag", False))
-    if needs_retrieval and not plans and not sources:
+    if needs_retrieval and not evidence_plans and not sources:
         is_not_found = "chua tim thay du thong tin" in draft_norm
         has_spec_claim = bool(re.search(r"\b\d+\s*(?:vcpu|core|gb\s*ram|gb\s*ssd)\b", draft_norm))
         is_package_spec_claim = has_spec_claim and (
@@ -768,7 +862,7 @@ def validate_response(
             or bool(re.search(r"\b(?:gia\s+goi|goi\s+moi|cau\s+hinh\s+goi|thong\s+so\s+goi)\b", user_norm))
         )
         has_concrete_claim = bool(
-            draft_prices
+            (draft_prices - base_prices - derived_prices)
             or is_package_spec_claim
             or re.search(r"(?:giam\s*\d+%|tang\s*\d+\s*thang|hoan\s*tien\s*\d+\s*ngay|uptime\s*\d+)", draft_norm)
         )

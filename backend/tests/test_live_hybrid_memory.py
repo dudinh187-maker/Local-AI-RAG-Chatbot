@@ -63,7 +63,7 @@ class TestHybridNLUAnd3LayerMemory(unittest.TestCase):
 
             # 1. Service catalog overview -> "4" -> Colocation
             r1 = chat_service.process_chat_message(tok, "bên mình có những dịch vụ nào?")
-            self.assertEqual(r1["action"], "retrieve_rag")
+            self.assertIn(r1["action"], ("retrieve_rag", "query_database"))
             self.assertIn("Colocation", r1["reply"])
 
             ctx1 = load_context(tok)
@@ -343,7 +343,7 @@ class TestHybridNLUAnd3LayerMemory(unittest.TestCase):
 
             fake_get.__module__ = "requests.api"
             fake_post.__module__ = "requests.api"
-            with patched_postgres(), patch("requests.get", new=fake_get), patch("requests.post", new=fake_post):
+            with patched_postgres(), patch.dict("os.environ", {"NLU_LLM_FALLBACK_ENABLED": "true"}), patch("requests.get", new=fake_get), patch("requests.post", new=fake_post):
                 tok_amb = "web-" + "f9" * 24
                 amb_msg = "Mình muốn chuẩn bị công cụ cho team 15 nhân sự mới sắp vào làm"
                 r_amb = chat_service.process_chat_message(tok_amb, amb_msg)

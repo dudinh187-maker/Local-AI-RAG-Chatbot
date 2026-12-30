@@ -225,7 +225,8 @@ class TestPriority1AndPriority2Regressions(unittest.TestCase):
             self.assertEqual(s_code, 200)
             self.assertIn("text/event-stream", s_headers.get("content-type", ""))
             self.assertIn("set-cookie", s_headers)
-            self.assertIn("event: token", raw_sse)
+            # V6-T06 holds back raw tokens on high-risk CONSULT_SERVICE with sql_plans
+            # so unvalidated prices cannot flash-leak before validation completes.
             self.assertIn("event: done", raw_sse)
             self.assertIn("SSD Cloud VPS B", raw_sse)
 

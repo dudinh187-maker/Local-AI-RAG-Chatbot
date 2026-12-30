@@ -225,6 +225,16 @@ def clear_slot(ctx: CustomerContext, slot_name: str) -> None:
         ctx.rejected_plans = []
 
 
+def is_prompt_injection(message: str) -> bool:
+    # Import lazily: dialogue_manager imports CustomerContext from this module.
+    from backend.core.dialogue_manager import _PROMPT_INJECTION_PATTERNS, _matches_any
+
+    raw = strip_vietnamese_tones(message).lower()
+    clean = re.sub(r"[^\w]+", " ", raw).strip()
+    norm = normalize_vietnamese_text(message)
+    return any(_matches_any(pattern, raw, clean, norm) for pattern in _PROMPT_INJECTION_PATTERNS)
+
+
 def is_natural_reset_request(message: str) -> bool:
     norm = strip_vietnamese_tones(_strip_zero_width(message)).lower()
     norm = re.sub(r"[^\w\s]", " ", norm)
@@ -276,6 +286,10 @@ _ORDINAL_SECOND_RE = re.compile(r"\b(goi\s+thu\s+hai|goi\s+thu\s+2|cai\s+thu\s+h
 _ORDINAL_THIRD_RE = re.compile(r"\b(goi\s+thu\s+ba|goi\s+thu\s+3)\b")
 _ORDINAL_LAST_RE = re.compile(r"\b(goi\s+cuoi(?:\s+cung)?|cai\s+cuoi)\b")
 _ORDINAL_PAIR_RE = re.compile(r"\b(2\s+goi(?:\s+do|\s+tren)?|hai\s+goi(?:\s+do|\s+tren)?|ca\s+2\s+goi|ca\s+hai\s+goi)\b")
+_FOCUSED_PLAN_RE = re.compile(r"\bgoi\s+(?:do|nay|vua\s+roi)\b")
+_HIGHEST_PLAN_RE = re.compile(r"\bgoi\s+(?:co\s+gia\s+|gia\s+)?cao\s+nhat\b")
+_SCALE_PLAN_CODE_RE = re.compile(r"\b168W-(?:SC|BG)-\d{4,}\b", re.I)
+_SUPPORT_TICKET_RE = re.compile(r"\b(?:TKT|ESC)-[A-Z0-9]{4,8}\b", re.I)
 _COMP_CHEAPER_RE = re.compile(r"\b(goi\s+re\s+hon|goi\s+thap\s+hon|re\s+hon|thap\s+hon)\b")
 _COMP_HIGHER_RE = re.compile(r"\b(goi\s+cao\s+hon|goi\s+dat\s+hon|goi\s+manh\s+hon|cao\s+hon|dat\s+hon|manh\s+hon|nang\s+len)\b")
 
@@ -346,6 +360,7 @@ class CustomerContext(BaseModel):
     pending_prompt_excerpt: str = ""
     technical_requirements: dict[str, str] = Field(default_factory=_default_tech_requirements)
     last_mentioned_plans: list[str] = Field(default_factory=list)
+    focused_plan: str = ""
     topics: dict[str, TopicState] = Field(default_factory=dict)
     unmet_notes: list[dict[str, Any]] = Field(default_factory=list)
     history_summary: str = ""
@@ -512,6 +527,7 @@ def _serialize_context_state(ctx: CustomerContext) -> dict[str, Any]:
         "pending_prompt_excerpt": ctx.pending_prompt_excerpt,
         "technical_requirements": dict(ctx.technical_requirements),
         "last_mentioned_plans": list(ctx.last_mentioned_plans),
+        "focused_plan": ctx.focused_plan,
         "topics": {k: v.model_dump() for k, v in ctx.topics.items()},
         "unmet_notes": list(ctx.unmet_notes[-20:]),
         "context_fence_message_id": int(ctx.context_fence_message_id or 0),
@@ -550,9 +566,9 @@ def _extract_non_adjacent_hardware(text: str) -> dict[str, str]:
         extracted["ram"] = val
 
     cpu_m = re.search(
-        r"\b(?:vcpu|cpu|core|nhan)\s*(?:len|xuong|khoang|tam|toi\s*thieu|la|thanh|=|:)?\s*(\d+)\b",
+        r"\b(?:vcpu|cpu|core|nhan(?!\s*(?:vien|su|khau)))\s*(?:len|xuong|khoang|tam|toi\s*thieu|la|thanh|=|:)?\s*(\d+)\b",
         norm,
-    ) or re.search(r"\b(\d+\s*(?:vcpu|cpu|core|nhan))\b", norm)
+    ) or re.search(r"\b(\d+\s*(?:vcpu|cpu|core|nhan(?!\s*(?:vien|su|khau))))\b", norm)
     if cpu_m:
         val = cpu_m.group(1).strip()
         if re.fullmatch(r"\d+", val):
@@ -590,6 +606,100 @@ def _extract_soft_constraints(text: str) -> list[str]:
     return found
 
 
+_V1_PLAN_NAMES = {
+    "CLOUD_BACKUP": r"cloud backup(?: - cloud vps)?",
+    "VPS_SG": r"(?:cloud )?vps (?:global|sg)",
+    "VPS": r"(?:ssd )?cloud vps|vps",
+    "CS": r"(?:ssd )?cloud server|cs",
+    "CLOUD_GPU": r"cloud gpu",
+    "GPU_SERVER": r"gpu server",
+    "DEDICATED": r"dedicated server",
+    "EMAIL": r"email server",
+    "COLO": r"colocation|colo",
+    "CLOUD_STORAGE": r"cloud storage",
+}
+_V1_PLAN_PREFIXES = "|".join(f"(?P<{code}>{pattern})" for code, pattern in _V1_PLAN_NAMES.items())
+_V1_PLAN_RE = re.compile(
+    rf"\b(?:(?:{_V1_PLAN_PREFIXES})[ -]+\(?(?P<level>1u standard|a *- *\d{{3}}|1 *tb|"
+    r"[a-f]|[1-6](?! *(?:v?cpu|core|gb|ram|thang|nam|trieu))|mini|starter|advanced|extremmer)|"
+    r"(?:vps(?:_sg)?|cs|cloud_gpu|cloud_backup)_[a-f]|"
+    r"(?:gpu_server|dedicated)_[1-6]|email_(?:mini|starter|advanced|extremmer)|"
+    r"colo_(?:1u_standard|a\d{3})|cloud_storage_1tb|(?:vps|cs|gpu|cdn|em|colo|sv|cloud)-?\d{1,3})\b",
+    re.I,
+)
+
+
+def _extract_plan_codes_v1(text: str) -> list[str]:
+    codes: list[str] = []
+    for match in _V1_PLAN_RE.finditer(text or ""):
+        code = match.group().upper()
+        if match["level"]:
+            prefix = next(key for key in _V1_PLAN_NAMES if match[key])
+            level = re.sub(r" *- *| (?=TB)", "", match["level"].upper())
+            code = prefix + "_" + level.replace(" ", "_")
+        if code not in codes:
+            codes.append(code)
+    return codes
+
+
+def _turn_plan_codes(text: str) -> list[str]:
+    codes = [code for code in _extract_plan_codes_v1(text) if "_" in code]
+    codes.extend(code.upper() for code in _SCALE_PLAN_CODE_RE.findall(text))
+    return list(dict.fromkeys(codes))
+
+
+def _update_customer_focus(ctx: CustomerContext, text: str, norm: str, pending: dict | None) -> None:
+    codes = _turn_plan_codes(text)
+    names = [
+        p for p in ctx.last_mentioned_plans
+        if p and re.search(rf"(?<!\w){re.escape(p)}(?!\w)", text, re.I)
+    ]
+    if pending and pending.get("type") == "select_option" and pending.get("kind") == "plan":
+        name = pending["value"]
+    elif len(codes) > 1 or len(names) > 1:
+        ctx.focused_plan = ""
+        return
+    elif names:
+        name = names[0]
+    elif codes or (ctx.last_mentioned_plans and _HIGHEST_PLAN_RE.search(norm)):
+        try:
+            catalog = get_all_service_plans()
+        except Exception:
+            catalog = []
+        if codes:
+            name = next((p["plan_name"] for p in catalog if p.get("plan_code") == codes[0]), codes[0])
+        else:
+            prices = {
+                p["plan_name"]: p["price_vnd"] for p in catalog
+                if p.get("plan_name") in ctx.last_mentioned_plans and p.get("price_vnd") is not None
+            }
+            name = max(prices, key=prices.get, default="")
+    else:
+        return
+
+    ctx.focused_plan = name
+    if name and name not in ctx.last_mentioned_plans:
+        ctx.last_mentioned_plans = [name, *ctx.last_mentioned_plans[:9]]
+
+
+def _upsert_turn_facts(ctx: CustomerContext, facts: list[dict], codes: list[str], tickets: list[str]) -> None:
+    from backend.core.memory_facts import _make_fact, upsert_memory_facts
+
+    fence = ctx.context_fence_message_id
+    for kind, values in (("plan_code", codes), ("ticket", tickets)):
+        for value in dict.fromkeys(values):
+            facts.append(_make_fact(ctx.session_id, fence, kind, value, value))
+    if not facts:
+        return
+    # upsert returns the process-local cache, which may lack facts loaded from a prior worker.
+    saved = upsert_memory_facts(ctx.session_id, fence, facts)
+    merged = {
+        (f["fact_type"], f["fact_key"]): f for f in (*ctx.memory_facts, *saved)
+        if f.get("is_active", True) and int(f.get("fence_message_id") or 0) == fence
+    }
+    ctx.memory_facts = list(merged.values())
+
+
 def _extract_rejected_plans(text: str, ctx: CustomerContext) -> list[str]:
     cleaned = _strip_zero_width(text).strip()
     if not cleaned:
@@ -601,14 +711,17 @@ def _extract_rejected_plans(text: str, ctx: CustomerContext) -> list[str]:
         return []
 
     rejected: list[str] = []
-    # Check explicit plan names in text
+    # Explicit plan names and codes take precedence over pronouns.
+    codes = _turn_plan_codes(cleaned)
     try:
         for plan in get_all_service_plans():
             p_name = str(plan.get("plan_name") or "").strip()
             if not p_name:
                 continue
             p_norm = strip_vietnamese_tones(p_name).lower()
-            if re.search(rf"(?<![a-z0-9]){re.escape(p_norm)}(?![a-z0-9])", norm_clean):
+            if plan.get("plan_code") in codes or (
+                p_norm in norm_clean and re.search(rf"(?<![a-z0-9]){re.escape(p_norm)}(?![a-z0-9])", norm_clean)
+            ):
                 if p_name not in rejected:
                     rejected.append(p_name)
     except Exception:
@@ -634,8 +747,13 @@ def _extract_rejected_plans(text: str, ctx: CustomerContext) -> list[str]:
                 idx = int(num_m.group(1))
                 if 1 <= idx <= len(plans):
                     rejected.append(plans[idx - 1])
-            elif len(plans) == 1 or re.search(r"\b(goi\s+do|goi\s+nay|goi\s+vua\s+roi)\b", norm_clean):
+            elif len(plans) == 1:
                 rejected.append(plans[0])
+            elif _FOCUSED_PLAN_RE.search(norm_clean):
+                if ctx.focused_plan in plans:
+                    rejected.append(ctx.focused_plan)
+                elif not ctx.focused_plan:
+                    rejected.append(plans[0])
     return rejected
 
 
@@ -1034,6 +1152,7 @@ class ContextManager:
             pending_prompt_excerpt=str(raw_state.get("pending_prompt_excerpt") or ""),
             technical_requirements=_normalize_tech_reqs(raw_state.get("technical_requirements")),
             last_mentioned_plans=list(raw_state.get("last_mentioned_plans") or []),
+            focused_plan=str(raw_state.get("focused_plan") or ""),
             topics=topics,
             unmet_notes=list(raw_state.get("unmet_notes") or []),
             history_summary=summary_text,
@@ -1071,6 +1190,7 @@ class ContextManager:
         ctx.pending_prompt_excerpt = ""
         ctx.technical_requirements = _default_tech_requirements()
         ctx.last_mentioned_plans = []
+        ctx.focused_plan = ""
         ctx.topics = {}
         ctx.unmet_notes = []
         ctx.episodic_memories = []
@@ -1139,6 +1259,7 @@ class ContextManager:
                     updated_at=_now_iso(),
                 )
                 ctx.active_service = target_service
+                ctx.focused_plan = ""
                 # Never re-inject previous topic's history-carried fallback_entities across a topic switch
                 allow_fallback_entities = False
                 # CTX-05: reset stale pending_options when switching topics
@@ -1222,6 +1343,8 @@ class ContextManager:
                 ctx.rejected_plans.append(only_plan)
         if len(ctx.rejected_plans) > 15:
             ctx.rejected_plans = ctx.rejected_plans[-15:]
+
+        _update_customer_focus(ctx, user_message, norm_msg, pending_res)
 
         # Apply explicit current-turn technical requirements (immediate overwrite on change)
         hw = turn_entities.hardware_requirements
@@ -1630,6 +1753,10 @@ class ContextManager:
         _ = intent
         clean_msg = _strip_zero_width(user_message).strip()
         with session_lock(ctx.session_token or ctx.session_id):
+            # Security decisions belong to dialogue_manager. Preserve the entire session.
+            if is_prompt_injection(clean_msg):
+                return ctx
+
             # CTX-05: Natural-language context reset ("bắt đầu lại", "chủ đề mới", ...)
             if is_natural_reset_request(clean_msg):
                 max_id = max((int(m.get("message_id") or 0) for m in ctx.recent_messages), default=0)
@@ -1669,6 +1796,7 @@ class ContextManager:
             if turn_entities is None:
                 turn_entities = extract_entities(clean_msg, history=None)
             phone, email = extract_contacts(clean_msg)
+            save_in_memory = False
             try:
                 self._persist_session_and_profile(
                     ctx=ctx,
@@ -1711,27 +1839,21 @@ class ContextManager:
                 next_id = max((int(m.get("message_id") or 0) for m in ctx.recent_messages), default=0) + 1
                 ctx.recent_messages.append({"message_id": next_id, "role": "user", "content": clean_msg, "created_at": _now_iso()})
                 ctx.total_message_count = max(ctx.total_message_count + 1, len(ctx.recent_messages))
-                _save_mem_context(ctx)
+                save_in_memory = True
 
             # Update grounded memory_facts when turn is NOT a recall/cross-customer probe
             if not ctx.cross_customer_probe_detected and not ctx.is_recall_query_this_turn:
                 try:
-                    from backend.core.memory_facts import (
-                        extract_grounded_facts_from_turn,
-                        upsert_memory_facts,
-                    )
+                    from backend.core.memory_facts import extract_grounded_facts_from_turn
 
                     new_facts = extract_grounded_facts_from_turn(clean_msg, ctx)
-                    if new_facts:
-                        ctx.memory_facts = upsert_memory_facts(
-                            ctx.session_id,
-                            int(ctx.context_fence_message_id or 0),
-                            new_facts,
-                        )
+                    _upsert_turn_facts(ctx, new_facts, _turn_plan_codes(clean_msg), [])
                 except Exception as exc:
                     logger.debug("memory_facts upsert skipped (%s)", type(exc).__name__)
 
             ctx.estimated_history_tokens = self.estimate_prompt_history_tokens(ctx)
+            if save_in_memory:
+                _save_mem_context(ctx)
             return ctx
 
     def resolve_references(
@@ -1790,7 +1912,7 @@ class ContextManager:
         ):
             return clean_msg
 
-        has_ref_cue = bool(_REFERENTIAL_CUE_RE.search(norm_clean))
+        has_ref_cue = bool(_REFERENTIAL_CUE_RE.search(norm_clean) or _HIGHEST_PLAN_RE.search(norm_clean))
         is_short_followup = len(norm_clean.split()) <= 6 and not services_in_msg and ctx.active_service != UNKNOWN_VALUE
 
         if not (intent.context_dependent or has_ref_cue or is_short_followup):
@@ -1820,6 +1942,8 @@ class ContextManager:
                         selected_plans.append(p_name)
             elif _ORDINAL_PAIR_RE.search(norm_clean):
                 selected_plans = plans[:2]
+            elif ctx.focused_plan in plans and (_FOCUSED_PLAN_RE.search(norm_clean) or _HIGHEST_PLAN_RE.search(norm_clean)):
+                selected_plans = [ctx.focused_plan]
             elif _COMP_CHEAPER_RE.search(norm_clean):
                 if len(plans) >= 2:
                     selected_plans = [plans[0]]
@@ -2329,37 +2453,38 @@ class ContextManager:
         assistant_reply: str,
         sql_plans: list[dict] | None = None,
     ) -> None:
-        extracted_names: list[str] = []
-        if sql_plans:
-            for plan in sql_plans:
-                name = str(plan.get("plan_name") or "").strip()
-                if name and name not in extracted_names:
-                    extracted_names.append(name)
-        elif assistant_reply:
-            norm_reply = strip_vietnamese_tones(assistant_reply).lower()
-            try:
-                catalog = get_all_service_plans()
-                hits: list[tuple[int, str]] = []
-                for plan in catalog:
-                    p_name = str(plan.get("plan_name") or "").strip()
-                    if not p_name:
-                        continue
-                    p_norm = strip_vietnamese_tones(p_name).lower()
-                    m = re.search(rf"(?<![a-z0-9]){re.escape(p_norm)}(?![a-z0-9])", norm_reply)
-                    if m:
-                        hits.append((m.start(), p_name))
-                hits.sort(key=lambda item: item[0])
-                for _, name in hits:
-                    if name not in extracted_names:
-                        extracted_names.append(name)
-            except Exception:
-                for m in _FALLBACK_PLAN_RE.finditer(assistant_reply):
-                    name = m.group(1).strip()
-                    if name not in extracted_names:
-                        extracted_names.append(name)
-
         reply_str = str(assistant_reply or "")
         norm_rep = strip_vietnamese_tones(reply_str).lower()
+        codes = _turn_plan_codes(reply_str)
+        sql_codes: list[str] = []
+        extracted_names: list[str] = []
+        hits: list[tuple[int, str]] = []
+        try:
+            catalog = sql_plans or (get_all_service_plans() if reply_str else [])
+        except Exception:
+            catalog = []
+            hits = [(m.start(), m.group(1)) for m in _FALLBACK_PLAN_RE.finditer(reply_str)]
+        for plan in catalog:
+            name = str(plan.get("plan_name") or "").strip()
+            code = str(plan.get("plan_code") or "").strip().upper()
+            if sql_plans and code:
+                sql_codes.append(code)
+            if sql_plans and name and name not in extracted_names:
+                extracted_names.append(name)
+            plain = strip_vietnamese_tones(name).lower()
+            match = None
+            if plain and plain in norm_rep:
+                match = re.search(rf"(?<![a-z0-9]){re.escape(plain)}(?![a-z0-9])", norm_rep)
+            if not match and code and code.lower() in norm_rep:
+                match = re.search(rf"\b{re.escape(code.lower())}\b", norm_rep)
+            if match or (code and code in codes):
+                if name:
+                    hits.append((match.start() if match else len(norm_rep), name))
+                if code and code not in codes:
+                    codes.append(code)
+        mentioned = list(dict.fromkeys(name for _, name in sorted(hits)))
+        if not extracted_names:
+            extracted_names = mentioned or codes
         is_catalog_overview = (
             "cloud server" in norm_rep
             and "cloud vps" in norm_rep
@@ -2369,7 +2494,19 @@ class ContextManager:
             and "4." in reply_str
         )
 
+        if not ctx.cross_customer_probe_detected:
+            # Only validated assistant replies can establish ticket ownership for recall.
+            tickets = _SUPPORT_TICKET_RE.findall(reply_str.upper())
+            plan_codes = [] if is_catalog_overview else (codes or sql_codes)
+            _upsert_turn_facts(ctx, [], plan_codes, tickets)
+
         if extracted_names and not is_catalog_overview:
+            # SQL may return several options even when the answer singles out just one.
+            if mentioned or len(extracted_names) == 1:
+                focus = mentioned or extracted_names
+                ctx.focused_plan = focus[0] if len(focus) == 1 else ""
+            if ctx.focused_plan not in extracted_names[:10]:
+                ctx.focused_plan = ""
             # CTX-05 (K2-T6): preserve up to 3 most recently discussed plans so "so sánh 2 gói trên" still works
             if len(extracted_names) == 1 and ctx.last_mentioned_plans:
                 merged_plans = [extracted_names[0]] + [

@@ -139,7 +139,7 @@ class TestUiCitationAndFastpathRegressions(unittest.TestCase):
             # Exactly 1 source chip for page 3 (no duplicate SQL + PDF)
             self.assertEqual(len(r2["sources"]), 1)
             self.assertEqual(r2["sources"][0]["source_page"], 3)
-            self.assertIn("bang_gia_cloud_vps.pdf", r2["sources"][0]["file_name"])
+            self.assertEqual(r2["sources"][0]["file_name"], "Bảng giá dịch vụ 168winwin (SQL)")
 
             # Next turn "gói 3" selects Colo A - 300 via pending_options
             ctx2 = load_context(tok)

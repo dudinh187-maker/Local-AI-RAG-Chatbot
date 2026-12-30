@@ -1001,6 +1001,70 @@ def _clean_rag_snippet(text: str, max_chars: int = 380) -> str:
     return f"{cut}..."
 
 
+_TECH_TERM_RE = re.compile(
+    r"\b(?:spf|dkim|ptr|kvm|bgp4?|waf|k8s|kubernetes|sla|uptime|backup|sao\s+luu|"
+    r"vat|gtgt|prometheus|rpo|rto)\b"
+)
+_TECH_ALIASES = {"kubernetes": "k8s", "sao luu": "backup", "gtgt": "vat", "uptime": "sla", "bgp4": "bgp"}
+_CHUNK_HEADER_RE = re.compile(
+    r"^\s*(?:\[(?:Dịch vụ:|Mục:|RAG Metadata|Nguồn:|Tài liệu:|Source:)[^\]\n]*\]"
+    r"|Nguồn\s+\d+\s*\([^)]*\):)\s*",
+    re.IGNORECASE,
+)
+
+
+def _technical_terms(text: str) -> set[str]:
+    terms = _TECH_TERM_RE.findall(strip_vietnamese_tones(text))
+    return {_TECH_ALIASES.get(term, term) for term in terms}
+
+
+def _technical_excerpt(message: str, sources: list[dict]) -> str:
+    """Prefer passages covering the most requested terms, breaking ties in retrieval order."""
+    requested = _technical_terms(message)
+    if not requested:
+        return ""
+    candidates = []
+    for source in sources:
+        raw = str(source.get("text") or "")
+        lines = []
+        heading_terms = set()
+        for line in raw.splitlines():
+            line = line.strip()
+            if line.startswith(("[Dịch vụ:", "[Mục:")):
+                heading_terms.update(_technical_terms(line.partition("]")[0]))
+            line = _CHUNK_HEADER_RE.sub("", line).strip()
+            if not line or line.startswith(("Bảng Giá & Dịch Vụ", "|", "[RAG Metadata")):
+                continue
+            lines.append(re.sub(r"^(?:[-•*]\s+|#+\s+)", "", line))
+        if not lines:
+            continue
+
+        hits = set()
+        for i, line in enumerate(lines):
+            if requested & _technical_terms(line):
+                hits.add(i)
+                if i + 1 < len(lines) and line.rstrip("* ").endswith((":", "?")):
+                    hits.add(i + 1)
+        # Only service/section headings can supply context missing from the body.
+        if not hits and not requested.intersection(heading_terms):
+            continue
+        excerpt = " ".join(line for i, line in enumerate(lines) if not hits or i in hits)
+        snippet = _clean_rag_snippet(excerpt, max_chars=550)
+        matched = requested & (_technical_terms(snippet) if hits else heading_terms)
+        if matched and snippet:
+            candidates.append((matched, snippet, bool(hits)))
+
+    snippets = []
+    remaining = requested.copy()
+    while remaining and candidates and len(snippets) < 3:
+        matched, snippet, _ = max(candidates, key=lambda item: (len(remaining & item[0]), item[2]))
+        if not (remaining & matched):
+            break
+        snippets.append(snippet)
+        remaining -= matched
+    return "\n\n".join(snippets)
+
+
 def _build_deterministic_fallback(
     message: str,
     ctx: CustomerContext,
@@ -1033,6 +1097,11 @@ def _build_deterministic_fallback(
             )
         if action_status.get("requiresContact"):
             parts.append("Vui lòng để lại SĐT hoặc email để kỹ thuật viên 168winwin liên hệ hỗ trợ bạn nhanh nhất.")
+
+    excerpt = _technical_excerpt(message, rag_sources) if rag_sources else ""
+    if excerpt:
+        parts.append(excerpt)
+        return "\n\n".join(parts)
 
     if action == "compare_services" and sql_plans:
         lines = ["So sánh nhanh các gói dịch vụ phù hợp trong CSDL 168winwin:"]
@@ -1271,6 +1340,7 @@ def generate_contextual_response(
         and model_mode is None
         and action in ("query_database", "consult_service")
         and not has_non_direct_intent
+        and not (sources and _technical_excerpt(message, sources))
         and not getattr(decision, "requires_ticket_write", False)
     ):
         return GenerationOutput(
@@ -1461,7 +1531,7 @@ def generate_contextual_response(
         used_model=effective_used_model,
         requested_model=resolution.requested_model,
         model_mode=resolution.model_mode,
-        fallback_used=resolution.fallback_used or (not resolution.available),
+        fallback_used=True,
         model_warning=resolution.warning,
         generation_method="deterministic_fallback",
         error_message=locals().get("last_error"),

@@ -7,7 +7,7 @@
 - **Kênh liên hệ hỗ trợ & tư vấn:** Hotline 0961319989 / 02422141666, Email contact@168winwin.vn, hỗ trợ kỹ thuật vận hành 24/7/365.
 
 ## Quy định Hợp đồng, Hóa đơn GTGT (VAT) và Thời hạn Thanh toán
-- **Ký kết hợp đồng & Hóa đơn tài chính:** 168winwin ký kết hợp đồng dịch vụ chính thức bằng văn bản (hoặc phụ lục điều chỉnh khi thay đổi cấu hình/chi phí) và xuất đầy đủ hóa đơn giá trị gia tăng (VAT theo mức thuế suất hiện hành của Nhà nước, ví dụ 8% hoặc 10% tùy nhóm dịch vụ và thời điểm xuất hóa đơn) qua hình thức chuyển khoản ngân hàng.
+- **Ký kết hợp đồng, Thuế VAT & Hóa đơn tài chính:** 168winwin ký kết hợp đồng dịch vụ chính thức bằng văn bản (hoặc phụ lục điều chỉnh khi thay đổi cấu hình/chi phí). **Toàn bộ giá niêm yết trên bảng giá CHƯA bao gồm thuế VAT**; khi xuất hóa đơn giá trị gia tăng (GTGT) qua chuyển khoản ngân hàng sẽ cộng thêm thuế suất VAT hiện hành của Nhà nước (áp dụng **10%** hoặc **8%** tùy nhóm dịch vụ và nghị định tại thời điểm xuất hóa đơn).
 - **Thời hạn thanh toán:** Khách hàng thanh toán đầy đủ cước phí theo thông báo thanh toán và hóa đơn GTGT trong vòng từ 03 đến 07 ngày làm việc (tùy theo quy định từng loại hợp đồng dịch vụ).
 - **Chính sách gia hạn dịch vụ:** Trước khi kết thúc thời hạn sử dụng ban đầu (thường trong vòng 15 đến 30 ngày), bộ phận kinh doanh gửi thông báo gia hạn. Nếu hai bên không có thay đổi hoặc yêu cầu chấm dứt bằng văn bản, hợp đồng dịch vụ được gia hạn nối tiếp theo kỳ hạn thỏa thuận.
 
@@ -28,7 +28,7 @@
 
 ## Cam kết Bảo trì Phần cứng, Sao lưu Dữ liệu và Quyền Riêng tư
 - **Bảo hành & Thay thế linh kiện (Dedicated Server):** Đối với dịch vụ thuê máy chủ vật lý riêng đặt tại Datacenter (như cụm FPT Duy Tân và các trung tâm dữ liệu Tier III), 168winwin đảm bảo hệ thống vận hành 24/7/365 với nguồn điện dự phòng UPS, máy phát điện, điều hòa tiêu chuẩn và thay thế miễn phí phần cứng lỗi trong suốt thời hạn thuê.
-- **Sao lưu dữ liệu (Backup) & Trách nhiệm dữ liệu:** Hệ thống Email doanh nghiệp được tích hợp sao lưu định kỳ hàng tuần (duy trì 02 bản sao lưu) kèm bộ lọc Anti-Spam độc lập. Đối với máy chủ tự quản trị (VPS/Dedicated), khách hàng chủ động sao lưu dữ liệu ứng dụng nội bộ trừ khi đăng ký gói dịch vụ sao lưu bổ sung.
+- **Sao lưu dữ liệu (Backup) & Trách nhiệm dữ liệu (Chính sách chuẩn duy nhất):** Hệ thống **Cloud Backup mua kèm** và **Email doanh nghiệp** được sao lưu tự động định kỳ **tối Thứ 7 hàng tuần** (duy trì đồng thời **02 bản sao lưu gần nhất**). Đối với máy chủ tự quản trị (VPS/Dedicated), khách hàng chủ động sao lưu dữ liệu ứng dụng nội bộ trừ khi đăng ký gói dịch vụ Cloud Backup bổ sung. *(Chính sách sao lưu chuẩn hiện hành áp dụng thống nhất thay thế các tài liệu bảng giá cũ.)*
 - **Bảo mật thông tin & Quyền sở hữu dữ liệu:** Toàn bộ dữ liệu và nội dung trao đổi phát sinh trên dịch vụ thuộc quyền sở hữu của khách hàng. 168winwin cam kết bảo mật tuyệt đối, không tự ý truy cập hoặc tiết lộ dữ liệu cho bên thứ ba trừ khi có yêu cầu hỗ trợ kỹ thuật từ khách hàng hoặc yêu cầu hợp pháp của cơ quan nhà nước có thẩm quyền.
 
 ## Cam kết Giải quyết Khiếu nại, Bồi thường và Miễn trừ Trách nhiệm
